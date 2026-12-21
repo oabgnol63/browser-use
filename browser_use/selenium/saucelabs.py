@@ -10,7 +10,7 @@ import os
 import urllib.error
 import urllib.request
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlparse
 
 from browser_use.utils import tls_context
 
@@ -26,6 +26,31 @@ SAUCELABS_REGIONS = {
 	'apac-southeast': 'apac-southeast-1',
 }
 SUPPORTED_BROWSERS = ('firefox', 'safari', 'chrome', 'edge')
+
+# Preferences that are safe to apply on SauceLabs-hosted browsers: they only silence
+# telemetry, updates, crash reporting/restore, beforeunload prompts, notifications and
+# the welcome page. Strict ETP, first-party isolation, cookie behaviour 5 and download
+# folder overrides are intentionally excluded so remote logins/OAuth flows keep working.
+SAUCELABS_SAFE_FIREFOX_PREFS: dict[str, bool | int | str] = {
+	'toolkit.telemetry.enabled': False,
+	'toolkit.telemetry.archive.enabled': False,
+	'toolkit.telemetry.unified': False,
+	'toolkit.telemetry.shutdownPingSender.enabled': False,
+	'datareporting.healthreport.uploadEnabled': False,
+	'app.shield.additional_optout': True,
+	'browser.shell.checkDefaultBrowser': False,
+	'browser.startup.homepage_override.mstone': 'ignore',
+	'startup.homepage_welcome_url': '',
+	'browser.tabs.crashReporting.sendReport': False,
+	'browser.crashReports.unsubmittedCheck.autoSubmit': False,
+	'browser.sessionstore.resume_from_crash': False,
+	'breakpad.reportURL': '',
+	'dom.disable_beforeunload': True,
+	'browser.tabs.warnOnClose': False,
+	'browser.warnOnQuit': False,
+	'dom.webnotifications.enabled': False,
+	'permissions.default.desktop-notification': 2,
+}
 
 _SAFARI_VERSION_MAP = {
 	'15': ('macOS 15', '18'),
@@ -50,14 +75,42 @@ def resolve_region(region: str = 'us-west') -> str:
 	)
 
 
+def parse_saucelabs_url(url: str | None) -> tuple[str | None, str | None, str | None]:
+	"""Extract (username, access_key, region) from a SauceLabs WebDriver hub URL, if applicable."""
+	if not url or not str(url).strip():
+		return None, None, None
+	parsed = urlparse(str(url).strip())
+	host = (parsed.hostname or '').lower()
+	if not host.endswith('.saucelabs.com'):
+		return None, None, None
+	username = unquote(parsed.username) if parsed.username else None
+	access_key = unquote(parsed.password) if parsed.password else None
+	region: str | None = None
+	if host.startswith('ondemand.'):
+		parts = host.split('.')
+		if len(parts) >= 4:
+			region = parts[1]
+	return username, access_key, region
+
+
+def _env_saucelabs_url() -> str | None:
+	return os.environ.get('SELENIUM_URL') or os.environ.get('SELENIUM_REMOTE_URL')
+
+
 def get_saucelabs_credentials(username: str | None = None, access_key: str | None = None) -> tuple[str, str]:
 	"""Return SauceLabs credentials from arguments or environment variables."""
-	resolved_username = (username or os.environ.get('SAUCE_USERNAME') or '').strip()
-	resolved_access_key = (access_key or os.environ.get('SAUCE_ACCESS_KEY') or '').strip()
+	url_user, url_key, _ = parse_saucelabs_url(_env_saucelabs_url())
+	resolved_username = (
+		username or os.environ.get('SAUCE_USERNAME') or os.environ.get('SAUCELABS_USERNAME') or url_user or ''
+	).strip()
+	resolved_access_key = (
+		access_key or os.environ.get('SAUCE_ACCESS_KEY') or os.environ.get('SAUCELABS_PRIVATEKEY') or url_key or ''
+	).strip()
 	if not resolved_username or not resolved_access_key:
 		raise ValueError(
-			'SauceLabs credentials are required. Provide username/access_key or set the '
-			'SAUCE_USERNAME and SAUCE_ACCESS_KEY environment variables.'
+			'SauceLabs credentials are required. Provide username/access_key or set '
+			'SAUCE_USERNAME/SAUCE_ACCESS_KEY (or SAUCELABS_USERNAME/SAUCELABS_PRIVATEKEY, or SELENIUM_URL) '
+			'environment variables.'
 		)
 	return resolved_username, resolved_access_key
 
@@ -74,6 +127,8 @@ def build_saucelabs_options(
 	additional_capabilities: dict[str, Any] | None = None,
 	firefox_preferences: dict[str, bool | int | str] | None = None,
 	extended_debugging: bool = False,
+	sauce_options: dict[str, Any] | None = None,
+	apply_default_firefox_prefs: bool = False,
 ) -> Any:
 	"""Build Selenium options configured for the SauceLabs W3C WebDriver grid."""
 	from selenium.webdriver import ChromeOptions, EdgeOptions, FirefoxOptions, SafariOptions
@@ -109,7 +164,7 @@ def build_saucelabs_options(
 	options.platform_name = platform_name
 	options.set_capability('pageLoadStrategy', 'eager')
 
-	sauce_options: dict[str, Any] = {
+	resolved_sauce_options: dict[str, Any] = {
 		'username': user,
 		'accessKey': key,
 		'name': test_name,
@@ -118,19 +173,32 @@ def build_saucelabs_options(
 		'maxDuration': 1800,
 	}
 	if prerun is not None:
-		sauce_options['prerun'] = prerun
+		resolved_sauce_options['prerun'] = prerun
 	if extended_debugging and browser_key in ('firefox', 'chrome'):
-		sauce_options['extendedDebugging'] = True
-	options.set_capability('sauce:options', sauce_options)
+		resolved_sauce_options['extendedDebugging'] = True
+	if sauce_options:
+		resolved_sauce_options.update(sauce_options)
+		if not resolved_sauce_options.get('username'):
+			resolved_sauce_options['username'] = user
+		if not resolved_sauce_options.get('accessKey'):
+			resolved_sauce_options['accessKey'] = key
+	options.set_capability('sauce:options', resolved_sauce_options)
 
 	if additional_capabilities:
 		for capability_name, capability_value in additional_capabilities.items():
 			options.set_capability(str(capability_name), capability_value)
 
 	if browser_key == 'firefox':
-		from browser_use.selenium.firefox_profile import apply_firefox_preferences
+		if apply_default_firefox_prefs:
+			from browser_use.selenium.firefox_profile import apply_firefox_preferences
 
-		apply_firefox_preferences(options, additional_prefs=firefox_preferences)
+			apply_firefox_preferences(options, additional_prefs=firefox_preferences)
+		else:
+			prefs: dict[str, bool | int | str] = dict(SAUCELABS_SAFE_FIREFOX_PREFS)
+			if firefox_preferences:
+				prefs.update(firefox_preferences)
+			for pref_name, pref_value in prefs.items():
+				options.set_preference(pref_name, pref_value)
 
 	return options
 
@@ -138,15 +206,18 @@ def build_saucelabs_options(
 def create_saucelabs_session(
 	browser: str = 'firefox',
 	*,
-	region: str = 'us-west',
+	region: str | None = None,
 	extension_path: str | list[str] | None = None,
+	page_load_timeout: float | None = 60.0,
+	script_timeout: float | None = 60.0,
 	**option_kwargs: Any,
 ) -> WebDriver:
 	"""Create a new WebDriver session on the SauceLabs grid."""
 	from selenium import webdriver
 	from selenium.webdriver.remote.file_detector import LocalFileDetector
 
-	region_code = resolve_region(region)
+	_, _, url_region = parse_saucelabs_url(_env_saucelabs_url())
+	region_code = resolve_region(region or url_region or 'us-west')
 	hub_url = SAUCELABS_HUB_URL.format(region=region_code)
 
 	username, access_key = get_saucelabs_credentials(
@@ -156,6 +227,13 @@ def create_saucelabs_session(
 	options = build_saucelabs_options(browser, username=username, access_key=access_key, **option_kwargs)
 
 	driver = webdriver.Remote(command_executor=hub_url, options=options, file_detector=LocalFileDetector())
+
+	if page_load_timeout is not None and hasattr(driver, 'set_page_load_timeout'):
+		with contextlib.suppress(Exception):
+			driver.set_page_load_timeout(float(page_load_timeout))
+	if script_timeout is not None and hasattr(driver, 'set_script_timeout'):
+		with contextlib.suppress(Exception):
+			driver.set_script_timeout(float(script_timeout))
 
 	if extension_path and str(browser or '').strip().lower() == 'firefox':
 		try:
@@ -265,6 +343,20 @@ def create_remote_driver(
 	firefox_preferences: dict[str, bool | int | str] | None = None,
 ) -> WebDriver:
 	"""Create a Selenium Remote WebDriver pointing at a custom WebDriver hub URL."""
+	url_user, url_key, url_region = parse_saucelabs_url(remote_url)
+	if url_region is not None or (url_user and url_key):
+		extra_caps = dict(capabilities) if capabilities else {}
+		sauce_opts = extra_caps.pop('sauce:options', None)
+		return create_saucelabs_session(
+			browser=browser,
+			region=url_region,
+			username=url_user,
+			access_key=url_key,
+			sauce_options=sauce_opts if isinstance(sauce_opts, dict) else None,
+			additional_capabilities=extra_caps or None,
+			firefox_preferences=firefox_preferences,
+		)
+
 	from selenium import webdriver
 	from selenium.webdriver.remote.file_detector import LocalFileDetector
 

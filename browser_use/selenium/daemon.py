@@ -115,7 +115,7 @@ class SeleniumDaemon:
 		if self._quit_done:
 			return
 		self._quit_done = True
-		if self.saucelabs_cfg and self._job_passed is not None:
+		if self.saucelabs_cfg is not None and self._job_passed is not None:
 			with contextlib.suppress(Exception):
 				self._update_saucelabs_job_status()
 		with contextlib.suppress(Exception):
@@ -133,19 +133,22 @@ class SeleniumDaemon:
 			except Exception as exc:
 				return {'error': str(exc)}
 
+	def _ping_response(self) -> dict[str, Any]:
+		return {
+			'pong': True,
+			'pid': os.getpid(),
+			'browser_kind': 'selenium',
+			'protocol': ipc.PROTOCOL,
+			'capabilities': {
+				'dom': not self.pixel_mode,
+				'pixel': True,
+				'browser': self.browser_name,
+			},
+		}
+
 	def _dispatch_meta(self, cmd: str, req: dict[str, Any]) -> dict[str, Any]:
 		if cmd == 'ping':
-			return {
-				'pong': True,
-				'pid': os.getpid(),
-				'browser_kind': 'selenium',
-				'protocol': ipc.PROTOCOL,
-				'capabilities': {
-					'dom': not self.pixel_mode,
-					'pixel': True,
-					'browser': self.browser_name,
-				},
-			}
+			return self._ping_response()
 
 		if cmd == 'shutdown':
 			self._quit_driver()
@@ -522,12 +525,15 @@ class SeleniumDaemon:
 			return fallback
 
 	def _update_saucelabs_job_status(self) -> None:
-		if not self.saucelabs_cfg or not getattr(self.driver, 'session_id', None):
+		if self.saucelabs_cfg is None or not getattr(self.driver, 'session_id', None):
 			return
+		from browser_use.selenium.saucelabs import parse_saucelabs_url
+
+		_, _, url_region = parse_saucelabs_url(os.environ.get('SELENIUM_URL') or os.environ.get('SELENIUM_REMOTE_URL'))
 		update_session_status(
 			str(self.driver.session_id),
 			passed=bool(self._job_passed),
-			region=str(self.saucelabs_cfg.get('region') or 'us-west'),
+			region=str(self.saucelabs_cfg.get('region') or url_region or 'us-west'),
 			username=self.saucelabs_cfg.get('username'),
 			access_key=self.saucelabs_cfg.get('access_key'),
 		)
@@ -563,7 +569,10 @@ async def serve_daemon(daemon: SeleniumDaemon) -> None:
 				return
 
 			try:
-				resp = await loop.run_in_executor(daemon._executor, daemon.dispatch, req)
+				if req.get('meta') == 'ping':
+					resp = daemon._ping_response()
+				else:
+					resp = await loop.run_in_executor(daemon._executor, daemon.dispatch, req)
 				writer.write((json.dumps(resp) + '\n').encode())
 				await writer.drain()
 			finally:
@@ -585,33 +594,66 @@ async def serve_daemon(daemon: SeleniumDaemon) -> None:
 		ipc.cleanup_endpoint(daemon.name)
 
 
+_SAUCELABS_KNOWN_KEYS = frozenset(
+	{
+		'region',
+		'browser_version',
+		'platform',
+		'test_name',
+		'username',
+		'access_key',
+		'prerun',
+		'extension_path',
+		'additional_capabilities',
+		'firefox_preferences',
+		'extended_debugging',
+		'apply_default_firefox_prefs',
+		'page_load_timeout',
+		'script_timeout',
+		'sauce_options',
+		'session_id',
+	}
+)
+
+
 def create_driver_from_config(cfg: dict[str, Any]) -> Any:
 	"""Instantiate a Selenium WebDriver (SauceLabs, remote URL, or local) from daemon config."""
 	browser = str(cfg.get('browser') or 'firefox')
-	if cfg.get('saucelabs'):
+	if cfg.get('saucelabs') is not None:
 		sl = dict(cfg['saucelabs'])
-		region = str(sl.get('region') or 'us-west')
+		region = sl.get('region')
 		if sl.get('session_id'):
 			return connect_to_saucelabs_session(
 				str(sl['session_id']),
-				region=region,
+				region=str(region or 'us-west'),
 				username=sl.get('username'),
 				access_key=sl.get('access_key'),
 			)
-		return create_saucelabs_session(
-			browser=browser,
-			region=region,
-			browser_version=str(sl.get('browser_version') or 'latest'),
-			platform=str(sl.get('platform') or 'Windows 11'),
-			test_name=str(sl.get('test_name') or 'browser-use-session'),
-			username=sl.get('username'),
-			access_key=sl.get('access_key'),
-			prerun=sl.get('prerun'),
-			extension_path=sl.get('extension_path'),
-			additional_capabilities=sl.get('additional_capabilities') or cfg.get('capabilities'),
-			firefox_preferences=sl.get('firefox_preferences') or cfg.get('firefox_preferences'),
-			extended_debugging=bool(sl.get('extended_debugging', False)),
-		)
+		extra_sauce_options: dict[str, Any] = {k: v for k, v in sl.items() if k not in _SAUCELABS_KNOWN_KEYS}
+		explicit_sauce_options = sl.get('sauce_options')
+		if isinstance(explicit_sauce_options, dict):
+			extra_sauce_options.update(explicit_sauce_options)
+		session_kwargs: dict[str, Any] = {
+			'browser': browser,
+			'region': str(region) if region else None,
+			'browser_version': str(sl.get('browser_version') or 'latest'),
+			'platform': str(sl.get('platform') or 'Windows 11'),
+			'test_name': str(sl.get('test_name') or 'browser-use-session'),
+			'username': sl.get('username'),
+			'access_key': sl.get('access_key'),
+			'prerun': sl.get('prerun'),
+			'extension_path': sl.get('extension_path'),
+			'additional_capabilities': sl.get('additional_capabilities') or cfg.get('capabilities'),
+			'firefox_preferences': sl.get('firefox_preferences') or cfg.get('firefox_preferences'),
+			'extended_debugging': bool(sl.get('extended_debugging', False)),
+			'apply_default_firefox_prefs': bool(sl.get('apply_default_firefox_prefs', False)),
+			'sauce_options': extra_sauce_options or None,
+		}
+		if 'page_load_timeout' in sl:
+			session_kwargs['page_load_timeout'] = sl['page_load_timeout']
+		if 'script_timeout' in sl:
+			session_kwargs['script_timeout'] = sl['script_timeout']
+		return create_saucelabs_session(**session_kwargs)
 	if cfg.get('remote_url'):
 		return create_remote_driver(
 			str(cfg['remote_url']),

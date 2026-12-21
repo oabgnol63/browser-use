@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from typing import Any
 
 from browser_use.ax import Printed
+
+LOCAL_TIMEOUT_S = 30.0
+REMOTE_STATE_TIMEOUT_S = 90.0
+REMOTE_ACT_TIMEOUT_S = 60.0
+
+
+def _is_remote_browser() -> bool:
+	"""Return True when running against a remote (e.g. SauceLabs) browser session."""
+	return os.environ.get('BU_REMOTE_BROWSER') == '1'
 
 
 class SeleniumAxHelpers:
@@ -16,16 +26,26 @@ class SeleniumAxHelpers:
 		ipc_send: Callable[..., Any],
 		log: Callable[[str], None] = print,
 		on_event: Callable[[dict[str, Any]], None] | None = None,
+		*,
+		state_timeout: float | None = None,
+		act_timeout: float | None = None,
 	) -> None:
 		self._ipc = ipc_send
 		self.log = log
 		self._on_event = on_event
 		self.acted: bool = False
+		remote = _is_remote_browser()
+		self._state_timeout = (
+			float(state_timeout) if state_timeout is not None else (REMOTE_STATE_TIMEOUT_S if remote else LOCAL_TIMEOUT_S)
+		)
+		self._act_timeout = (
+			float(act_timeout) if act_timeout is not None else (REMOTE_ACT_TIMEOUT_S if remote else LOCAL_TIMEOUT_S)
+		)
 
 	def state(self, max: int = 3000) -> Printed:
 		"""Extract and print the current page state in 1.0 ultrafast format."""
 		self.acted = False
-		r = self._ipc({'meta': 'dom_state', 'max': max}, response_timeout=30.0)
+		r = self._ipc({'meta': 'dom_state', 'max': max}, response_timeout=self._state_timeout)
 		text = str(r.get('text') or '')
 		self.log(text)
 		return Printed(text)
@@ -33,7 +53,7 @@ class SeleniumAxHelpers:
 	def click(self, id: int) -> Printed:
 		"""Click the element identified by id from the latest bu.state()."""
 		self.acted = True
-		r = self._ipc({'meta': 'dom_act', 'op': 'click', 'id': int(id)}, response_timeout=30.0)
+		r = self._ipc({'meta': 'dom_act', 'op': 'click', 'id': int(id)}, response_timeout=self._act_timeout)
 		line = str(r.get('line') or f'[ok] click [{id}]')
 		self.log(line)
 		return Printed(line)
@@ -43,7 +63,7 @@ class SeleniumAxHelpers:
 		self.acted = True
 		r = self._ipc(
 			{'meta': 'dom_act', 'op': 'type', 'id': int(id), 'text': str(text), 'enter': bool(enter)},
-			response_timeout=30.0,
+			response_timeout=self._act_timeout,
 		)
 		line = str(r.get('line') or f'[ok] type [{id}]')
 		self.log(line)

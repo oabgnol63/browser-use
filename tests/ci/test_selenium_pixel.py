@@ -23,11 +23,16 @@ from browser_use.selenium.actions import (
 	png_dimensions,
 	png_to_jpeg,
 )
-from browser_use.selenium.daemon import SeleniumDaemon, serve_daemon
+from browser_use.selenium.ax import SeleniumAxHelpers
+from browser_use.selenium.daemon import SeleniumDaemon, create_driver_from_config, serve_daemon
 from browser_use.selenium.saucelabs import (
+	SAUCELABS_SAFE_FIREFOX_PREFS,
 	build_saucelabs_options,
 	connect_to_saucelabs_session,
+	create_remote_driver,
+	create_saucelabs_session,
 	get_saucelabs_credentials,
+	parse_saucelabs_url,
 	resolve_region,
 	update_session_status,
 )
@@ -216,8 +221,197 @@ def test_saucelabs_regions_and_credentials(monkeypatch: pytest.MonkeyPatch) -> N
 
 	monkeypatch.delenv('SAUCE_USERNAME', raising=False)
 	monkeypatch.delenv('SAUCE_ACCESS_KEY', raising=False)
+	monkeypatch.delenv('SAUCELABS_USERNAME', raising=False)
+	monkeypatch.delenv('SAUCELABS_PRIVATEKEY', raising=False)
+	monkeypatch.delenv('SELENIUM_URL', raising=False)
+	monkeypatch.delenv('SELENIUM_REMOTE_URL', raising=False)
 	with pytest.raises(ValueError):
 		get_saucelabs_credentials()
+
+
+def test_saucelabs_url_parsing_and_remote_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+	monkeypatch.delenv('SAUCE_USERNAME', raising=False)
+	monkeypatch.delenv('SAUCE_ACCESS_KEY', raising=False)
+	monkeypatch.delenv('SAUCELABS_USERNAME', raising=False)
+	monkeypatch.delenv('SAUCELABS_PRIVATEKEY', raising=False)
+	monkeypatch.delenv('SELENIUM_REMOTE_URL', raising=False)
+
+	url = 'https://alice:secret%2Bkey@ondemand.eu-central-1.saucelabs.com:443/wd/hub'
+	assert parse_saucelabs_url(url) == ('alice', 'secret+key', 'eu-central-1')
+	assert parse_saucelabs_url('http://localhost:4444/wd/hub') == (None, None, None)
+
+	monkeypatch.setenv('SELENIUM_URL', url)
+	assert get_saucelabs_credentials() == ('alice', 'secret+key')
+
+	captured: dict[str, Any] = {}
+
+	def fake_create(**kwargs: Any) -> str:
+		captured.update(kwargs)
+		return 'routed-driver'
+
+	monkeypatch.setattr('browser_use.selenium.saucelabs.create_saucelabs_session', fake_create)
+	assert create_remote_driver(url, browser='firefox') == 'routed-driver'
+	assert captured['region'] == 'eu-central-1'
+	assert captured['username'] == 'alice'
+	assert captured['access_key'] == 'secret+key'
+
+	# Empty saucelabs={} is still treated as a remote SauceLabs config, not local Firefox
+	monkeypatch.setattr('browser_use.selenium.daemon.create_saucelabs_session', fake_create)
+	captured.clear()
+	assert create_driver_from_config({'browser': 'firefox', 'saucelabs': {}}) == 'routed-driver'
+	assert captured['browser'] == 'firefox'
+	assert captured['region'] is None
+
+	b = Browser('selenium', saucelabs={})
+	assert b.saucelabs == {}
+	with pytest.raises(ValueError, match='not both'):
+		Browser('selenium', saucelabs={}, remote_url='http://localhost:4444')
+
+
+def test_saucelabs_credentials_legacy_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+	monkeypatch.delenv('SAUCE_USERNAME', raising=False)
+	monkeypatch.delenv('SAUCE_ACCESS_KEY', raising=False)
+	monkeypatch.setenv('SAUCELABS_USERNAME', 'legacy-user')
+	monkeypatch.setenv('SAUCELABS_PRIVATEKEY', 'legacy-key')
+	assert get_saucelabs_credentials() == ('legacy-user', 'legacy-key')
+
+	monkeypatch.setenv('SAUCE_USERNAME', 'primary-user')
+	monkeypatch.setenv('SAUCE_ACCESS_KEY', 'primary-key')
+	assert get_saucelabs_credentials() == ('primary-user', 'primary-key')
+
+
+def test_saucelabs_firefox_safe_prefs_and_opt_in() -> None:
+	opts = build_saucelabs_options(
+		'firefox',
+		username='alice',
+		access_key='secret',
+		firefox_preferences={'custom.pref': 1},
+	)
+	prefs = opts.to_capabilities()['moz:firefoxOptions']['prefs']
+	for key, val in SAUCELABS_SAFE_FIREFOX_PREFS.items():
+		assert prefs[key] == val
+	assert prefs['custom.pref'] == 1
+	assert 'privacy.firstparty.isolate' not in prefs
+	assert 'browser.contentblocking.category' not in prefs
+	assert 'network.cookie.cookieBehavior' not in prefs
+	assert 'browser.download.folderList' not in prefs
+
+	strict_opts = build_saucelabs_options(
+		'firefox',
+		username='alice',
+		access_key='secret',
+		apply_default_firefox_prefs=True,
+	)
+	strict_prefs = strict_opts.to_capabilities()['moz:firefoxOptions']['prefs']
+	assert strict_prefs['privacy.firstparty.isolate'] is True
+
+
+def test_saucelabs_extra_options_and_daemon_config_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
+	opts = build_saucelabs_options(
+		'firefox',
+		username='alice',
+		access_key='secret',
+		sauce_options={
+			'seleniumVersion': '4.41.0',
+			'tunnelName': 'my-tunnel',
+			'screenResolution': '1920x1080',
+			'build': 'ci-42',
+		},
+	)
+	sl_caps = opts.to_capabilities()['sauce:options']
+	assert sl_caps['username'] == 'alice'
+	assert sl_caps['accessKey'] == 'secret'
+	assert sl_caps['seleniumVersion'] == '4.41.0'
+	assert sl_caps['tunnelName'] == 'my-tunnel'
+	assert sl_caps['screenResolution'] == '1920x1080'
+	assert sl_caps['build'] == 'ci-42'
+
+	captured: dict[str, Any] = {}
+
+	def fake_create(**kwargs: Any) -> str:
+		captured.update(kwargs)
+		return 'fake-driver'
+
+	monkeypatch.setattr('browser_use.selenium.daemon.create_saucelabs_session', fake_create)
+	driver = create_driver_from_config(
+		{
+			'browser': 'firefox',
+			'saucelabs': {
+				'region': 'eu-central',
+				'username': 'alice',
+				'access_key': 'secret',
+				'seleniumVersion': '4.41.0',
+				'tunnelName': 'corp-tunnel',
+				'sauce_options': {'screenResolution': '1440x900'},
+				'apply_default_firefox_prefs': True,
+				'page_load_timeout': 45,
+				'script_timeout': 30,
+			},
+		}
+	)
+	assert driver == 'fake-driver'
+	assert captured['region'] == 'eu-central'
+	assert captured['apply_default_firefox_prefs'] is True
+	assert captured['page_load_timeout'] == 45
+	assert captured['script_timeout'] == 30
+	assert captured['sauce_options'] == {
+		'seleniumVersion': '4.41.0',
+		'tunnelName': 'corp-tunnel',
+		'screenResolution': '1440x900',
+	}
+
+
+def test_saucelabs_create_session_applies_remote_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+	from selenium import webdriver
+
+	class _TimeoutDriver:
+		def __init__(self) -> None:
+			self.page_load: float | None = None
+			self.script: float | None = None
+
+		def set_page_load_timeout(self, timeout: float) -> None:
+			self.page_load = timeout
+
+		def set_script_timeout(self, timeout: float) -> None:
+			self.script = timeout
+
+	drivers: list[_TimeoutDriver] = []
+
+	def fake_remote(*args: Any, **kwargs: Any) -> _TimeoutDriver:
+		d = _TimeoutDriver()
+		drivers.append(d)
+		return d
+
+	monkeypatch.setattr(webdriver, 'Remote', fake_remote)
+
+	create_saucelabs_session(browser='firefox', username='u', access_key='k')
+	assert (drivers[-1].page_load, drivers[-1].script) == (60.0, 60.0)
+
+	create_saucelabs_session(browser='firefox', username='u', access_key='k', page_load_timeout=45.0, script_timeout=30.0)
+	assert (drivers[-1].page_load, drivers[-1].script) == (45.0, 30.0)
+
+
+def test_selenium_ax_helpers_remote_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+	recorded: list[tuple[str, float]] = []
+
+	def fake_ipc(req: dict[str, Any], *, response_timeout: float = 0.0) -> dict[str, Any]:
+		recorded.append((str(req.get('meta')), response_timeout))
+		return {'text': 'ok', 'line': 'ok'}
+
+	monkeypatch.delenv('BU_REMOTE_BROWSER', raising=False)
+	local_ax = SeleniumAxHelpers(fake_ipc, log=lambda _: None)
+	local_ax.state()
+	local_ax.click(1)
+	local_ax.type(2, 'hi')
+	assert recorded == [('dom_state', 30.0), ('dom_act', 30.0), ('dom_act', 30.0)]
+
+	recorded.clear()
+	monkeypatch.setenv('BU_REMOTE_BROWSER', '1')
+	remote_ax = SeleniumAxHelpers(fake_ipc, log=lambda _: None)
+	remote_ax.state()
+	remote_ax.click(1)
+	remote_ax.type(2, 'hi')
+	assert recorded == [('dom_state', 90.0), ('dom_act', 60.0), ('dom_act', 60.0)]
 
 
 def test_saucelabs_options_safari_normalization() -> None:
@@ -423,3 +617,38 @@ async def test_agent_pixel_mode_repl_isolation_and_auto_screenshot(tmp_path, mon
 	finally:
 		_send_ipc(name, {'meta': 'shutdown'})
 		thread.join(timeout=5)
+
+
+def test_daemon_ping_not_blocked_by_slow_webdriver_call() -> None:
+	started = threading.Event()
+	release = threading.Event()
+
+	class _SlowFakeDriver(FakeWebDriver):
+		def get(self, url: str) -> None:
+			started.set()
+			release.wait(timeout=5.0)
+			super().get(url)
+
+	fake = _SlowFakeDriver(platform='Windows 11')
+	name, thread = _start_fake_daemon(fake, pixel_mode=False)
+	nav_result: dict[str, Any] = {}
+
+	def run_nav() -> None:
+		nav_result.update(_send_ipc(name, {'method': 'Page.navigate', 'params': {'url': 'https://slow.test'}}))
+
+	nav_thread = threading.Thread(target=run_nav, daemon=True)
+	try:
+		nav_thread.start()
+		assert started.wait(timeout=3.0), 'slow navigate did not enter driver.get()'
+
+		# Ping must succeed immediately even while driver.get() holds the worker thread & lock
+		assert ipc.ping(name, timeout=1.0) is True
+		assert not release.is_set()
+	finally:
+		release.set()
+		nav_thread.join(timeout=5.0)
+		_send_ipc(name, {'meta': 'shutdown'})
+		thread.join(timeout=5.0)
+
+	assert nav_result.get('result') == {'frameId': 'main'}
+	assert 'https://slow.test' in fake.nav_history

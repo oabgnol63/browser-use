@@ -622,7 +622,7 @@ class Agent:
 				if (
 					result is not None
 					and self.browser.kind == 'selenium'
-					and self.browser.saucelabs
+					and self.browser.saucelabs is not None
 					and (passed := result.is_successful()) is not None
 				):
 					await asyncio.to_thread(self.browser.set_job_status, passed)

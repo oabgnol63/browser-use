@@ -663,11 +663,11 @@ class Browser:
 				raise ValueError(f'selenium_browser must be one of {", ".join(SELENIUM_BROWSERS)}, not {selenium_browser!r}')
 			if saucelabs is not None and not isinstance(saucelabs, dict):
 				raise TypeError(f'saucelabs must be a dict or None, not {type(saucelabs).__name__}')
-			if saucelabs and remote_url:
+			if saucelabs is not None and remote_url:
 				raise ValueError('Pass either saucelabs=... or remote_url=..., not both')
 			if dpr is not None and (isinstance(dpr, bool) or not isinstance(dpr, (int, float)) or dpr <= 0):
 				raise ValueError(f'dpr must be a positive number or None, not {dpr!r}')
-		local_selenium = self.kind == 'selenium' and not saucelabs and not remote_url
+		local_selenium = self.kind == 'selenium' and saucelabs is None and not remote_url
 		launches = self.kind == 'chromium' or (self.kind == 'chrome' and profile is not None) or local_selenium
 		where = {'cloud': 'Browser() (a cloud browser)', 'chrome': "Browser('chrome') (your open Chrome)"}.get(
 			self.kind, f'Browser({self.kind!r})'
@@ -1130,7 +1130,7 @@ class Browser:
 					'BU_NAME': self.name,
 					'BU_BACKEND': 'selenium',
 					'BU_OWN_BROWSER': '1',
-					**({'BU_REMOTE_BROWSER': '1'} if (self.saucelabs or self.remote_url) else {}),
+					**({'BU_REMOTE_BROWSER': '1'} if (self.saucelabs is not None or self.remote_url) else {}),
 				}
 			if self.cdp_url:
 				try:
