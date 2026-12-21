@@ -33,7 +33,7 @@ import urllib.request
 import uuid
 import webbrowser
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from browser_use.auth import browser_use_api_key, cloud_error_text, harness_dir_setting, record_auth_event
 from browser_use.browser import local as _local
@@ -47,7 +47,8 @@ BLANK_OR_INTERNAL = ('about:', 'chrome:', 'chrome-', 'devtools:', 'edge:', 'brav
 load_env()  # 0.x read .env on import; credentials below resolve from it
 
 CLOUD_API = 'https://api.browser-use.com/api/v4'
-KINDS = ('cloud', 'chromium', 'chrome')
+KINDS = ('cloud', 'chromium', 'chrome', 'selenium')
+SELENIUM_BROWSERS = ('firefox', 'safari', 'chrome', 'edge')
 _STORAGE = "cloud_profile_id (cloud), Browser('chrome', profile=...) or Browser('chromium', user_data_dir=...)."
 _IN_TASK = (  # measured: a cloud browser answers {} to device metrics and Network's UA override and changes nothing
 	'say it in the task: the agent can send Emulation.setUserAgentOverride and, on a local browser, '
@@ -211,6 +212,8 @@ class _Default(str):
 
 
 US = _Default('us')
+DEFAULT_SELENIUM_BROWSER = _Default('firefox')
+SELENIUM_START_WAIT_S = 120  # SauceLabs VMs can take 30-90s to cold-start
 PROXY_WAIT_S = 10.0  # rotate_proxy(): how long to wait for the new exit IP to show up
 # Our cloud browsers serve BrowserUse.setProxy over CDP (authorized by the CDP session, no API key), so a cdp_url cloud
 # browser gets rotate_proxy() without a key: CDP first, then the API when a key is set.
@@ -549,11 +552,15 @@ def _install_cleanup() -> None:
 
 
 def _kind(kind: str | None, local: bool, use_cloud: bool | None, cdp_url: str | None) -> str:
-	"""'cloud', 'chromium', 'chrome' or 'cdp' (cdp_url). local=True and 0.x use_cloud=False mean 'chromium'."""
+	"""'cloud', 'chromium', 'chrome', 'selenium' or 'cdp' (cdp_url). local=True and 0.x use_cloud=False mean 'chromium'."""
 	if kind is not None and kind not in KINDS:
-		raise ValueError(f"Browser({kind!r}): pick 'cloud' (default), 'chromium' (a fresh local browser) or 'chrome' (yours)")
+		raise ValueError(
+			f"Browser({kind!r}): pick 'cloud' (default), 'chromium' (a fresh local browser), 'chrome' (yours) or 'selenium'"
+		)
 	if sum(map(bool, (kind, local, cdp_url, use_cloud))) > 1 or (use_cloud is False and kind == 'cloud'):
-		raise ValueError("Pass one of Browser('chromium' | 'chrome' | 'cloud'), local=True, cdp_url=... or use_cloud=True")
+		raise ValueError(
+			"Pass one of Browser('chromium' | 'chrome' | 'cloud' | 'selenium'), local=True, cdp_url=... or use_cloud=True"
+		)
 	if cdp_url:
 		return 'cdp'
 	return kind or ('chromium' if local or use_cloud is False else 'cloud')
@@ -587,7 +594,7 @@ class Browser:
 
 	def __init__(
 		self,
-		kind: Literal['cloud', 'chromium', 'chrome'] | None = None,
+		kind: Literal['cloud', 'chromium', 'chrome', 'selenium'] | None = None,
 		*,
 		profile: str | None = None,
 		headless: bool | None = None,
@@ -605,6 +612,13 @@ class Browser:
 		allowed_domains: list[str] | None = None,
 		prohibited_domains: list[str] | None = None,
 		block_ip_addresses: bool = False,
+		selenium_browser: Literal['firefox', 'safari', 'chrome', 'edge'] = DEFAULT_SELENIUM_BROWSER,  # type: ignore[assignment]
+		saucelabs: dict[str, Any] | None = None,
+		remote_url: str | None = None,
+		selenium_capabilities: dict[str, Any] | None = None,
+		firefox_preferences: dict[str, bool | int | str] | None = None,
+		human_mouse: bool = False,
+		dpr: float | None = None,
 		**kwargs,
 	):
 		"""Configure a browser; live_view=None prints the link, True also opens it, and False hides it."""
@@ -644,7 +658,17 @@ class Browser:
 				)
 			)
 		self.domains = DomainRules.of(allowed_domains, prohibited_domains, block_ip_addresses)
-		launches = self.kind == 'chromium' or (self.kind == 'chrome' and profile is not None)
+		if self.kind == 'selenium':
+			if str(selenium_browser).lower() not in SELENIUM_BROWSERS:
+				raise ValueError(f'selenium_browser must be one of {", ".join(SELENIUM_BROWSERS)}, not {selenium_browser!r}')
+			if saucelabs is not None and not isinstance(saucelabs, dict):
+				raise TypeError(f'saucelabs must be a dict or None, not {type(saucelabs).__name__}')
+			if saucelabs and remote_url:
+				raise ValueError('Pass either saucelabs=... or remote_url=..., not both')
+			if dpr is not None and (isinstance(dpr, bool) or not isinstance(dpr, (int, float)) or dpr <= 0):
+				raise ValueError(f'dpr must be a positive number or None, not {dpr!r}')
+		local_selenium = self.kind == 'selenium' and not saucelabs and not remote_url
+		launches = self.kind == 'chromium' or (self.kind == 'chrome' and profile is not None) or local_selenium
 		where = {'cloud': 'Browser() (a cloud browser)', 'chrome': "Browser('chrome') (your open Chrome)"}.get(
 			self.kind, f'Browser({self.kind!r})'
 		)
@@ -658,6 +682,13 @@ class Browser:
 			('cloud_timeout', cloud_timeout is not None, self.kind == 'cloud'),
 			('live_view', live_view, self.kind == 'cloud'),
 			('captcha_solver', captcha_solver is False, self.kind == 'cloud'),
+			('selenium_browser', not isinstance(selenium_browser, _Default), self.kind == 'selenium'),
+			('saucelabs', saucelabs is not None, self.kind == 'selenium'),
+			('remote_url', remote_url is not None, self.kind == 'selenium'),
+			('selenium_capabilities', selenium_capabilities is not None, self.kind == 'selenium'),
+			('firefox_preferences', firefox_preferences is not None, self.kind == 'selenium'),
+			('human_mouse', human_mouse is True, self.kind == 'selenium'),
+			('dpr', dpr is not None, self.kind == 'selenium'),
 		):
 			if value and not ok:
 				fix = {
@@ -668,6 +699,13 @@ class Browser:
 					'cloud_timeout': 'the timeout is for Browser() (a cloud browser)',
 					'live_view': 'live view is for Browser() (a cloud browser)',
 					'captcha_solver': 'only Browser() (a cloud browser) has a captcha solver to turn off',
+					'selenium_browser': "only Browser('selenium', ...) takes selenium_browser=",
+					'saucelabs': "only Browser('selenium', ...) takes saucelabs=",
+					'remote_url': "only Browser('selenium', ...) takes remote_url=",
+					'selenium_capabilities': "only Browser('selenium', ...) takes selenium_capabilities=",
+					'firefox_preferences': "only Browser('selenium', ...) takes firefox_preferences=",
+					'human_mouse': "only Browser('selenium', ...) takes human_mouse=",
+					'dpr': "only Browser('selenium', ...) takes dpr=",
 				}.get(option, "Browser('chromium', ...) launches a local browser with it")
 				raise ValueError(f'{where} does not take {option}=: {fix}')
 		if user_data_dir and _local.is_default_user_data_dir(user_data_dir):
@@ -681,6 +719,16 @@ class Browser:
 		self.use_cloud = self.kind == 'cloud'
 		self.chrome_profile, self.headless, self.user_data_dir = profile, headless, user_data_dir
 		self.executable_path = executable_path
+		self.selenium_browser = str(selenium_browser).lower()
+		self.saucelabs = dict(saucelabs) if saucelabs is not None else None
+		self.remote_url = remote_url
+		self.selenium_capabilities = dict(selenium_capabilities) if selenium_capabilities is not None else None
+		self.firefox_preferences = dict(firefox_preferences) if firefox_preferences is not None else None
+		self.human_mouse = bool(human_mouse)
+		self.dpr = float(dpr) if dpr is not None else None
+		self._selenium_pixel_mode = False
+		self._selenium_strict_clicks = False
+		self._selenium_proc: subprocess.Popen | None = None
 		self.keep_alive, self.live_view, self.captcha_solver = keep_alive, live_view, captcha_solver
 		proxy = cloud_proxy_country_code.lower() if cloud_proxy_country_code else None  # the API takes 'de', rejects 'DE'
 		self.profile, self.proxy, self.timeout = cloud_profile_id, proxy, cloud_timeout or 60
@@ -822,11 +870,17 @@ class Browser:
 		"""Our daemon is gone (crash, OOM, kill) or lost its browser connection: start it again on the same browser.
 		A daemon that answers but whose browser connection is stuck is killed, never shut down: a cloud daemon's shutdown
 		(and browser-harness's own stale-daemon handling) stops the cloud browser this reattaches to."""
+		from browser_harness import _ipc as ipc
 		from browser_harness import admin
 
 		from browser_use.harness_cloud import daemon_healthy
 
 		assert self.name
+		if self.kind == 'selenium':
+			if ipc.ping(self.name, timeout=3.0):
+				return
+			self._start_selenium_daemon()
+			return
 		if admin.daemon_alive(self.name):
 			if daemon_healthy(self.name):
 				return
@@ -836,6 +890,92 @@ class Browser:
 		except Exception as e:
 			raise RuntimeError(f'The browser is gone: its browser-harness daemon stopped and could not reattach: {e}') from None
 		self._attach_agent_tab()
+
+	def set_job_status(self, passed: bool) -> None:
+		"""Record pass/fail status on the Selenium daemon for SauceLabs REST update on shutdown."""
+		if self.kind == 'selenium' and self.name:
+			with contextlib.suppress(Exception):
+				_daemon_request(self.name, {'meta': 'set_job_status', 'passed': bool(passed)}, timeout=5)
+
+	def _start_selenium_daemon(self) -> None:
+		"""Launch browser_use.selenium.daemon as a detached subprocess and wait for IPC Protocol 2 readiness."""
+		from browser_harness import _ipc as ipc
+
+		assert self.name
+		cfg = {
+			'browser': self.selenium_browser,
+			'headless': True if self.headless is None else bool(self.headless),
+			'pixel_mode': bool(self._selenium_pixel_mode),
+			'strict_clicks': bool(self._selenium_strict_clicks),
+			'human_mouse': self.human_mouse,
+			'dpr': self.dpr,
+			'executable_path': self.executable_path,
+			'firefox_preferences': self.firefox_preferences,
+			'remote_url': self.remote_url,
+			'capabilities': self.selenium_capabilities,
+			'saucelabs': self.saucelabs,
+		}
+		fd, cfg_path = tempfile.mkstemp(prefix='bu-selenium-', suffix='.json')
+		try:
+			if sys.platform != 'win32':
+				with contextlib.suppress(OSError):
+					os.chmod(cfg_path, 0o600)
+			with os.fdopen(fd, 'w', encoding='utf-8') as f:
+				json.dump(cfg, f)
+				f.flush()
+				os.fsync(f.fileno())
+		except BaseException:
+			with contextlib.suppress(OSError):
+				os.unlink(cfg_path)
+			raise
+
+		env = {
+			**os.environ,
+			'BU_NAME': self.name,
+			'BU_SELENIUM_CONFIG': cfg_path,
+			'BU_SELENIUM_CLEANUP_CONFIG': '1',
+		}
+		log_file = ipc.log_path(self.name)
+		log_file.parent.mkdir(parents=True, exist_ok=True)
+		proc: subprocess.Popen | None = None
+		try:
+			sink = open(log_file, 'ab')
+			try:
+				spawn_kw: dict[str, Any] = ipc.spawn_kwargs()
+				proc = subprocess.Popen(
+					[sys.executable, '-m', 'browser_use.selenium.daemon'],
+					env=env,
+					stdin=subprocess.DEVNULL,
+					stdout=subprocess.DEVNULL,
+					stderr=sink,
+					**spawn_kw,
+				)
+			finally:
+				sink.close()
+			self._selenium_proc = proc
+
+			deadline = time.monotonic() + SELENIUM_START_WAIT_S
+			while time.monotonic() < deadline:
+				if ipc.ping(self.name, timeout=1.0):
+					return
+				if proc.poll() is not None:
+					tail = ''
+					with contextlib.suppress(OSError):
+						tail = log_file.read_text(encoding='utf-8', errors='replace').strip()[-800:]
+					raise RuntimeError(
+						f'Selenium daemon exited during startup (code {proc.returncode})' + (f':\n{tail}' if tail else '')
+					)
+				time.sleep(0.15)
+			raise RuntimeError(f'Selenium daemon did not become ready within {SELENIUM_START_WAIT_S}s; see {log_file}')
+		except BaseException:
+			if proc is not None and proc.poll() is None:
+				with contextlib.suppress(OSError):
+					proc.kill()
+				with contextlib.suppress(Exception):
+					proc.wait(timeout=2)
+			with contextlib.suppress(OSError):
+				os.unlink(cfg_path)
+			raise
 
 	def remember_tab(self) -> None:
 		"""At the end of an Agent run on a keep_alive Browser: the tab the agent works in, for a daemon started again."""
@@ -854,13 +994,14 @@ class Browser:
 			)['result']
 
 		try:
-			if (
-				cdp('Runtime.evaluate', expression='document.visibilityState', returnByValue=True)['result'].get('value')
-				== 'hidden'
-			):
-				return None
-			with contextlib.suppress(Exception):  # an action highlight a killed REPL worker drew has no timer left to hide it
-				cdp('Overlay.hideHighlight')
+			if self.kind != 'selenium':
+				if (
+					cdp('Runtime.evaluate', expression='document.visibilityState', returnByValue=True)['result'].get('value')
+					== 'hidden'
+				):
+					return None
+				with contextlib.suppress(Exception):  # an action highlight a killed REPL worker drew has no timer left to hide it
+					cdp('Overlay.hideHighlight')
 			return base64.b64decode(cdp('Page.captureScreenshot', format='jpeg', quality=70)['data'])
 		except Exception:  # - no daemon, a gone browser or tab, a timeout: the judge goes without
 			return None
@@ -979,6 +1120,18 @@ class Browser:
 			raise
 		_LIVE.add(self)
 		try:
+			if self.kind == 'selenium':
+				from browser_harness import _ipc as ipc
+
+				await asyncio.to_thread(self._start_selenium_daemon)
+				daemon_pid = await asyncio.to_thread(ipc.identify, self.name, 5.0)
+				self._watchdog = _local.start_watchdog(0, '', self.name, daemon_pid, '')
+				return {
+					'BU_NAME': self.name,
+					'BU_BACKEND': 'selenium',
+					'BU_OWN_BROWSER': '1',
+					**({'BU_REMOTE_BROWSER': '1'} if (self.saucelabs or self.remote_url) else {}),
+				}
 			if self.cdp_url:
 				try:
 					ws = await asyncio.to_thread(_ws_url, self.cdp_url)
@@ -1130,6 +1283,15 @@ class Browser:
 			name, self.name, self._agent_tab = self.name, None, None
 			if name and _shutdown_daemon(name) and self.id and self._daemon_env.get('BU_BROWSER_ID') == self.id:
 				self.stopped = True  # the daemon stopped it before it acknowledged
+			se_proc, self._selenium_proc = self._selenium_proc, None
+			if se_proc is not None:
+				with contextlib.suppress(Exception):
+					se_proc.wait(timeout=5)
+				if se_proc.poll() is None:
+					with contextlib.suppress(OSError):
+						se_proc.kill()
+					with contextlib.suppress(Exception):
+						se_proc.wait(timeout=2)
 			launched, self._local = self._local, None
 			if launched is not None:  # after the daemon: it never reconnects to a Chrome that is going away
 				launched.stop()

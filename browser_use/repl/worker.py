@@ -38,16 +38,18 @@ import urllib.request
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from browser_use import ax
 from browser_use.domains import DomainRules
 from browser_use.exceptions import BrowserConnectionLost
-from browser_use.remote_upload import set_files, uploader
+from browser_use.remote_upload import local_paths, set_files, uploader
 from browser_use.repl.captcha import Captcha, EventPump
 from browser_use.repl.capture import CDP_TIMEOUT_S, SCREENSHOT_TIMEOUT_S, capture
 from browser_use.repl.highlight import Highlighter
 from browser_use.repl.network_idle import wait_for_network_idle
 from browser_use.repl.page_info import install as install_page_info
+from browser_use.repl.pixel import PixelState, build_pixel_namespace
 from browser_use.repl.session import (
 	MAX_OUTPUT_CHARS,
 	SECRET_PLACEHOLDER,
@@ -387,12 +389,12 @@ class CountedBu:
 	"""The agent's `bu`: each public method call is counted as bu.<name>. The worker keeps the raw object, so its own
 	state print after a cell is not counted."""
 
-	def __init__(self, bu: ax.AxHelpers) -> None:
+	def __init__(self, bu: Any) -> None:
 		object.__setattr__(self, '_bu', bu)
 
 	def __getattr__(self, name: str):
 		value = getattr(self._bu, name)
-		public = not name.startswith('_') and hasattr(ax.AxHelpers, name)  # not a name the model's code set on bu
+		public = not name.startswith('_') and hasattr(type(self._bu), name)  # not a name the model's code set on bu
 		return _counted(f'bu.{name}', value) if callable(value) and public else value
 
 	def __setattr__(self, name: str, value) -> None:
@@ -523,12 +525,14 @@ EDITABLE = """function () {
 }"""
 
 
-def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Callable[[float], str | None]]:
+def _install(ns: dict, secrets: list) -> tuple[Any, Captcha, Callable[[float], str | None], PixelState | None]:
 	env = dict(os.environ)  # the allowlisted env the parent gave us
 	from browser_harness import helpers  # loads .env files and agent_helpers.py into this process
 
 	os.environ.clear()  # whatever those added (DATABASE_URL, ...) does not survive
 	os.environ.update(env)
+	backend = os.environ.get('BU_BACKEND', 'cdp')
+	mode = os.environ.get('BU_MODE', 'default')
 
 	raw_send = helpers._send
 
@@ -615,11 +619,12 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 		visible tab."""
 		try:
 			with highlight.hidden() if highlight else contextlib.nullcontext():
-				r = raw_cdp(
-					'Runtime.evaluate', expression='document.visibilityState', returnByValue=True, _response_timeout=timeout
-				)
-				if r['result'].get('value') == 'hidden':
-					return None
+				if backend != 'selenium' and mode != 'pixel':
+					r = raw_cdp(
+						'Runtime.evaluate', expression='document.visibilityState', returnByValue=True, _response_timeout=timeout
+					)
+					if r['result'].get('value') == 'hidden':
+						return None
 				return raw_cdp('Page.captureScreenshot', format='jpeg', quality=70, _response_timeout=timeout)['data']
 		except Exception:  # - a gone browser or tab, a timeout: the judge goes without
 			return None
@@ -709,6 +714,15 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 		if known_secrets:
 			refuse_placeholder(method, params)
 		if method == 'DOM.setFileInputFiles':  # local paths, also on a remote browser (bu's recipe on the cloud default)
+			if backend == 'selenium':
+				paths = local_paths(params.get('files') or [])
+				raw_cdp(
+					'DOM.setFileInputFiles',
+					session_id,
+					_response_timeout=params.get('_response_timeout', SCREENSHOT_TIMEOUT_S),
+					**{**params, 'files': paths},
+				)
+				return {}
 			set_input_files(session_id, params)
 			return {}
 		if method in NAVIGATING:
@@ -736,7 +750,11 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 					f.write(f'{tab}\n')
 			return result
 		with highlight.hidden() if highlight else contextlib.nullcontext():  # the model never sees a highlight
-			result = capture(raw_cdp, helpers.current_tab, session_id, activate=cloud, frozen=frozen, **params)
+			if backend == 'selenium' or mode == 'pixel':
+				timeout = params.pop('_response_timeout', SCREENSHOT_TIMEOUT_S)
+				result = raw_cdp('Page.captureScreenshot', session_id, _response_timeout=timeout, **params)
+			else:
+				result = capture(raw_cdp, helpers.current_tab, session_id, activate=cloud, frozen=frozen, **params)
 		# Every screenshot the agent takes is shown to the model as a native image.
 		if isinstance(result, dict) and result.get('data'):
 			fmt = params.get('format', 'png')
@@ -963,6 +981,39 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 		"""Names of the secrets you can type with type_secret(name)."""
 		return sorted({n for n, _, _ in secrets})
 
+	if mode == 'pixel':
+
+		def type_secret_pixel(name: str) -> None:
+			"""Type the secret called `name` into the currently focused element (pixel mode)."""
+			candidates = [(totp(v) if name.endswith('bu_2fa_code') else v, scope) for n, v, scope in secrets if n == name]
+			if not candidates:
+				raise KeyError(f'No secret named {name!r}; secret_names() lists them')
+			value = candidates[0][0]
+			pixel_state.mark_acted()
+			_type_keys(value)
+
+		pixel_ns, pixel_state = build_pixel_namespace(
+			backend=backend,
+			ipc_send=helpers._send,
+			cdp=cdp,
+			raw_cdp=raw_cdp,
+			helpers=helpers,
+			shots=shots,
+			add_image=_add_image,
+			checkpoint=checkpoint,
+			show_image=show_image,
+			type_secret_pixel=type_secret_pixel,
+			secret_names=secret_names,
+			check_url=check_url,
+		)
+		for k in list(ns.keys()):
+			if k not in ('__name__', '__bu_display'):
+				ns.pop(k, None)
+		for pname, pval in pixel_ns.items():
+			ns[pname] = _counted(pname, pval) if inspect.isroutine(pval) else pval
+		captcha.pump = lambda: None
+		return None, captcha, final_screenshot, pixel_state
+
 	ns.update(
 		screenshot=screenshot,
 		show_image=show_image,
@@ -971,17 +1022,46 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 		secret_names=secret_names,
 		solve_captcha=captcha.solve,
 	)
-	ns['upload_file'] = uploader(plain, lambda: cloud)
+	if backend == 'selenium':
+
+		def selenium_upload_file(selector, path):
+			"""Set local file(s) on a file input via Selenium WebDriver (supports SauceLabs LocalFileDetector)."""
+			paths = local_paths(path)
+			if isinstance(selector, int):
+				raw_cdp('DOM.setFileInputFiles', backendNodeId=selector, files=paths, _response_timeout=SCREENSHOT_TIMEOUT_S)
+				return len(paths)
+			nid = raw_cdp('DOM.querySelector', selector=str(selector), _response_timeout=CDP_TIMEOUT_S).get('nodeId')
+			if not nid:
+				raise RuntimeError(f'upload_file: no element for {selector!r}')
+			raw_cdp('DOM.setFileInputFiles', nodeId=nid, files=paths, _response_timeout=SCREENSHOT_TIMEOUT_S)
+			return len(paths)
+
+		ns['upload_file'] = selenium_upload_file
+	else:
+		ns['upload_file'] = uploader(plain, lambda: cloud)
 	bu = None
-	if os.environ.get('BU_MODE') != 'ultrafast':
+	if mode != 'ultrafast':
 		# One reader of the daemon's events, so solver events are never lost; wait_for_network_idle() reads through it.
 		events = EventPump(helpers._send, captcha.observe)
 		# Our cloud browsers send solver events, and a Chrome Browser launched names each finished download from its
 		# events (CellStats.name_download): read continuously. The user's Chrome is read when the agent asks.
-		if cloud or os.environ.get('BU_OWN_BROWSER') == '1':
+		if cloud or (os.environ.get('BU_OWN_BROWSER') == '1' and backend != 'selenium'):
 			events.start()
 		captcha.pump = events.pump
 		helpers.drain_events = ns['drain_events'] = events.drain_events
+	elif backend == 'selenium':
+		from browser_use.selenium.ax import SeleniumAxHelpers
+
+		bu = SeleniumAxHelpers(helpers._send, on_event=captcha.observe)
+		ns['bu'] = CountedBu(bu)
+		captcha.pump = bu._pump
+		helpers.drain_events = ns['drain_events'] = bu.drain_events
+
+		def print_(*args, **kwargs):
+			"""print() for the cell: a bu result is already printed, so it prints empty."""
+			print(*('' if isinstance(a, ax.Printed) else a for a in args), **kwargs)
+
+		ns['print'] = print_
 	else:
 		bu = ax.AxHelpers(cdp, on_event=captcha.observe)
 		ns['bu'] = CountedBu(bu)
@@ -999,7 +1079,10 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 		if name not in ('cdp', 'print') and not name.startswith('_') and inspect.isroutine(value):
 			if getattr(value, '__module__', None) in own:
 				ns[name] = _counted(name, value)
-	return bu, captcha, final_screenshot
+	if os.environ.get('BU_STRICT_UI') == '1':
+		for _blocked in ('js', 'cdp', 'http_get'):
+			ns.pop(_blocked, None)
+	return bu, captcha, final_screenshot, None
 
 
 def _ask_parent(rfile, wfile):
@@ -1303,7 +1386,7 @@ def main() -> None:
 	sys.stderr.reconfigure(encoding='utf-8', line_buffering=True)  # type: ignore[attr-defined]
 	_redact_between_cells(secrets)  # after reconfigure(): it seeks, which a pipe refuses
 	ns: dict = {'__name__': '__main__', '__bu_display': _display}
-	bu, captcha, final_screenshot = _install(ns, secrets)
+	bu, captcha, final_screenshot, pixel_state = _install(ns, secrets)
 	ask = _ask_parent(rfile, wfile)
 	if init.get('search'):
 		ns['search'] = _counted('search', _search(ask))
@@ -1343,6 +1426,8 @@ def main() -> None:
 		os.close(wfd)
 		try:
 			_back_to_agent_tab()
+			if pixel_state is not None and msg['op'] == 'exec':
+				pixel_state.reset_cell()
 			if msg['op'] == 'exec':
 				_run(_compile(msg['code'], msg['n']), ns, loop)
 			else:  # 'eval': read an existing value for delivery
@@ -1363,6 +1448,14 @@ def main() -> None:
 					bu.state()
 				except Exception as e:
 					print(f'[state unavailable: {type(e).__name__}: {e}]')
+			if pixel_state is not None and pixel_state.acted and not pixel_state.shot_taken and msg['op'] == 'exec':
+				try:
+					settle_s = float(os.environ.get('BU_PIXEL_SETTLE_S', '0.5'))
+					if settle_s > 0:
+						time.sleep(settle_s)
+					ns['screenshot']()
+				except Exception as e:
+					print(f'[screenshot unavailable: {type(e).__name__}: {e}]')
 			if notice := captcha.report():  # a solve that is running or ended: the agent waits instead of reloading
 				print(notice)
 			with contextlib.suppress(Exception):  # local: nothing else reads the daemon's events between cells

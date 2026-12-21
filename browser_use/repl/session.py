@@ -37,7 +37,7 @@ from typing import Any, cast
 
 from browser_use import search as web
 
-MODES = ('default', 'ultrafast')
+MODES = ('default', 'ultrafast', 'pixel')
 STREAM_LIMIT = 256 * 1024 * 1024
 MAX_OUTPUT_CHARS = 12_000  # per cell, cut in the worker so a huge print never crosses the channel
 ENV_ALLOW = {
@@ -61,7 +61,7 @@ def check_mode(mode: str | None) -> str:
 	if mode is None:  # Pi: mode undefined means 'default'
 		return 'default'
 	if mode not in MODES:
-		raise ValueError("mode must be 'default' or 'ultrafast'.")
+		raise ValueError("mode must be 'default', 'ultrafast' or 'pixel'.")
 	return mode
 
 
@@ -325,10 +325,12 @@ class Repl:
 		rotate_proxy: Callable[[str | None], Awaitable[dict]] | None = None,
 		rotate_proxy_cdp: bool = False,
 		highlight_actions: bool = False,
+		strict_ui: bool = False,
 		feedback: Callable[[dict], str] | None = None,
 	):
 		self.workspace, self.env, self.mode = workspace, env or {}, check_mode(mode)
 		self.highlight_actions = highlight_actions
+		self.strict_ui = strict_ui
 		self.reattach, self.after_cell, self.search, self.downloads = reattach, after_cell, search, downloads
 		self.feedback, self.rotate_proxy, self.rotate_proxy_cdp = feedback, rotate_proxy, rotate_proxy_cdp
 		self.secrets = scoped_secrets(secrets)  # (name, value, domain pattern or None)
@@ -392,10 +394,12 @@ class Repl:
 		env['BH_TELEMETRY'] = '0'
 		env['BU_MODEL_CODE'] = '1'  # the model's code: its browser_use.feedback() is not the user's consent (feedback.py)
 		env.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8')  # page text is Unicode; Windows defaults to cp1252
-		if self.mode == 'ultrafast':
-			env['BU_MODE'] = 'ultrafast'
+		if self.mode in ('ultrafast', 'pixel'):
+			env['BU_MODE'] = self.mode
 		if self.highlight_actions:
 			env['BU_HIGHLIGHT_ACTIONS'] = '1'
+		if self.strict_ui:
+			env['BU_STRICT_UI'] = '1'
 		log = open(self.state / 'worker.log', 'ab')  # noqa: ASYNC230 - handed to the child process
 		try:
 			self.proc = subprocess.Popen(  # noqa: ASYNC220 - asyncio forks synchronously too; see self.proc

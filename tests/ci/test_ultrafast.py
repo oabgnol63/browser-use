@@ -134,15 +134,16 @@ def ids(text):
 
 def test_mode_validation(tmp_path):
 	for bad in ('fast', 'Ultrafast', ''):
-		with pytest.raises(ValueError, match="mode must be 'default' or 'ultrafast'."):
+		with pytest.raises(ValueError, match="mode must be 'default', 'ultrafast' or 'pixel'."):
 			Agent('t', 'test', mode=bad, workspace=tmp_path)
-		with pytest.raises(ValueError, match="mode must be 'default' or 'ultrafast'."):
+		with pytest.raises(ValueError, match="mode must be 'default', 'ultrafast' or 'pixel'."):
 			build_agent('test', mode=bad)
-		with pytest.raises(ValueError, match="mode must be 'default' or 'ultrafast'."):
+		with pytest.raises(ValueError, match="mode must be 'default', 'ultrafast' or 'pixel'."):
 			Repl(tmp_path, mode=bad)
 	assert Agent('t', 'test', workspace=tmp_path).mode == 'default'
 	assert Agent('t', 'test', workspace=tmp_path, mode=None).mode == 'default'  # Pi: undefined means 'default'
 	assert Repl(tmp_path, mode='ultrafast').mode == 'ultrafast'
+	assert Repl(tmp_path, mode='pixel').mode == 'pixel'
 
 
 def static_instructions(agent):

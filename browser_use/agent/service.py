@@ -30,7 +30,15 @@ from pydantic_ai.usage import RequestUsage
 
 from browser_use.agent.judge import FINAL_SCREENSHOT_TIMEOUT_S, judge_cached, judge_run
 from browser_use.agent.loop import Session, _projected, build_agent, model_kind, reasoning_supported, run, usage_and_cost
-from browser_use.agent.prompt import CAPTCHA_PROMPT, CLOUD_PROMPT, LOCAL_PROMPT, NO_CAPTCHA_PROMPT, SEARCH_PROMPT
+from browser_use.agent.prompt import (
+	CAPTCHA_PROMPT,
+	CLOUD_PROMPT,
+	LOCAL_PROMPT,
+	NO_CAPTCHA_PROMPT,
+	SEARCH_PROMPT,
+	SELENIUM_DOM_ADDENDUM,
+	STRICT_UI_PROMPT,
+)
 from browser_use.agent.views import AgentHistoryList
 from browser_use.auth import browser_use_api_key, record_auth_event
 from browser_use.browser import Browser
@@ -259,6 +267,7 @@ class Agent:
 		web_search: bool = False,
 		max_context_chars: int | None = None,
 		highlight_actions: bool = True,
+		strict_ui: bool = False,
 		judge: bool = True,
 		judge_context: str | None = None,
 		**kwargs: Any,
@@ -279,6 +288,8 @@ class Agent:
 			raise TypeError(f'web_search must be True or False, not {web_search!r}')
 		if not isinstance(highlight_actions, bool):
 			raise TypeError(f'highlight_actions must be True or False, not {highlight_actions!r}')
+		if not isinstance(strict_ui, bool):
+			raise TypeError(f'strict_ui must be True or False, not {strict_ui!r}')
 		if not isinstance(judge, bool):
 			raise TypeError(f'judge must be True or False, not {judge!r}')
 		if judge_context is not None and not isinstance(judge_context, str):
@@ -310,9 +321,18 @@ class Agent:
 			)
 		self.task, self.llm, self.browser, self.tools = task, as_chat_model(llm), browser, tools
 		self._tasks = [task]  # every task this agent ran (follow-ups too): telemetry never sends their text
-		# bu-fast and bu-ultrafast are evaluated in ultrafast mode (Google Flights: 0/3 in default mode, 3/3)
-		fast = gateway_alias(self.llm) in ('bu-fast', 'bu-ultrafast')
+		# bu-fast and bu-ultrafast are evaluated in ultrafast mode (Google Flights: 0/3 in default mode, 3/3);
+		# Selenium browsers also default to ultrafast (DOM `bu.*` backed by index.js) unless the caller picks another mode.
+		fast = gateway_alias(self.llm) in ('bu-fast', 'bu-ultrafast') or browser.kind == 'selenium' or strict_ui
 		self.mode = check_mode(mode if mode is not None else 'ultrafast' if fast else 'default')
+		if self.mode == 'pixel' and not self.use_vision:
+			raise ValueError("mode='pixel' requires vision (cannot be combined with use_vision=False).")
+		if strict_ui and self.mode == 'default':
+			raise ValueError("strict_ui=True requires mode='ultrafast' or mode='pixel' (mode='default' relies on js/cdp).")
+		if browser.kind == 'selenium':
+			highlight_actions = False
+			if browser.domains:
+				logger.warning('Browser(allowed_domains/prohibited_domains) enforcement is not yet supported on Selenium v1.')
 		self.output_model_schema = output_model_schema or str
 		try:  # a JSON-schema dict or an instance failed only in run(), with a raw pydantic SchemaError
 			TypeAdapter(self.output_model_schema).json_schema()
@@ -324,6 +344,7 @@ class Agent:
 		self.sensitive_data = dict(sensitive_data or {})
 		self.extend_system_message, self.reasoning = extend_system_message or '', reasoning
 		self.web_search, self.max_context_chars, self.highlight_actions = web_search, max_context_chars, highlight_actions
+		self.strict_ui = strict_ui
 		self.judge, self.judge_context = judge, judge_context or None
 		self._judge_cost: float | None = None  # the last run's judge cost (telemetry)
 		self._final_page: BinaryContent | None = None  # the last run's final page, for the judge
@@ -420,6 +441,8 @@ class Agent:
 						else LOCAL_PROMPT
 						if self._launched()
 						else '',
+						SELENIUM_DOM_ADDENDUM if self.browser.kind == 'selenium' and self.mode != 'pixel' else '',
+						STRICT_UI_PROMPT if self.strict_ui else '',
 						SEARCH_PROMPT if self._search else '',  # off: the default prompt stays byte-identical
 						self.browser.domains.prompt(
 							browser_blocks=not self.browser._attached()
@@ -515,6 +538,9 @@ class Agent:
 				for sub in ('.browser-use', 'downloads'):  # an unwritable workspace fails here, before a browser is billed
 					(self.workspace / sub).mkdir(exist_ok=True)
 			self.browser._downloads_dir = self.workspace / 'downloads'  # a keep_alive browser's later stop() copies there
+			if self.browser.kind == 'selenium':
+				self.browser._selenium_pixel_mode = self.mode == 'pixel'
+				self.browser._selenium_strict_clicks = self.strict_ui
 			phase, t = 'browser_start', now()
 			try:
 				env = await self.browser.start()  # also on a follow-up: a daemon that died since is started again
@@ -540,7 +566,7 @@ class Agent:
 					mode=self.mode,
 					secrets=self.sensitive_data,
 					reattach=self.browser.reattach,
-					after_cell=self.browser.after_cell if self.browser.domains else None,
+					after_cell=self.browser.after_cell if self.browser.domains and self.browser.kind != 'selenium' else None,
 					search=self._search,
 					downloads=self._list_downloads if self.browser.use_cloud or self._launched() else None,
 					rotate_proxy=self.browser.rotate_proxy
@@ -548,6 +574,7 @@ class Agent:
 					else None,
 					rotate_proxy_cdp=self.browser.can_rotate_proxy() and browser_module.CDP_ROTATE_SHIPPED,
 					highlight_actions=self.highlight_actions,
+					strict_ui=self.strict_ui,
 					feedback=self._reports,
 				)
 			history, self._continue = (self._history if self._continue else None), False
@@ -592,6 +619,13 @@ class Agent:
 			try:
 				phase = 'shutdown'
 				self.browser.note_downloads(self.workspace / '.browser-use' / 'downloads.jsonl')
+				if (
+					result is not None
+					and self.browser.kind == 'selenium'
+					and self.browser.saucelabs
+					and (passed := result.is_successful()) is not None
+				):
+					await asyncio.to_thread(self.browser.set_job_status, passed)
 				if not self.browser.keep_alive:
 					await self._shutdown()
 				else:

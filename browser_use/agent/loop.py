@@ -67,7 +67,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 
-from browser_use.agent.prompt import SYSTEM_PROMPT, secrets_prompt
+from browser_use.agent.prompt import PIXEL_PROMPT, SYSTEM_PROMPT, secrets_prompt
 from browser_use.agent.views import AgentHistoryList
 from browser_use.ax import AX_PROMPT
 from browser_use.llm import gateway_llm, model_ref, skip_responses_transform
@@ -91,6 +91,7 @@ logger = logging.getLogger(__name__)
 # Not never: Anthropic rejects a request with more than 100 images.
 PRUNE_IMAGES_AT = 20
 KEEP_IMAGE_RESULTS = 2
+KEEP_IMAGE_RESULTS_PIXEL = 4
 DELIVER_NOW = (
 	'Budget nearly exhausted. Deliver the verified result now with finish/finish_from_repl. '
 	'Reference saved files; explicitly list missing evidence. Do not perform more browser actions. '
@@ -584,7 +585,8 @@ class BrowserLoop(AbstractCapability[Session]):
 		s.rejected_items.clear()
 		s.rate_limit_attempts = 0  # once per inference, not per RetryModelRequest
 		s.messages = ctx.messages
-		pruned = _prune_images(ctx.messages)
+		keep = KEEP_IMAGE_RESULTS_PIXEL if getattr(s.repl, 'mode', 'default') == 'pixel' else KEEP_IMAGE_RESULTS
+		pruned = _prune_images(ctx.messages, keep=keep)
 		if pruned is not None:  # same pattern as ProcessHistory: new objects, persisted
 			ctx.messages[:] = pruned
 			request_context.messages = pruned.copy()
@@ -1288,8 +1290,8 @@ def _is_image(c: Any) -> bool:
 	return isinstance(c, BinaryContent) and c.is_image
 
 
-def _prune_images(messages: list[ModelMessage]) -> list[ModelMessage] | None:
-	"""Once more than PRUNE_IMAGES_AT tool results carry images, keep images only in the last KEEP_IMAGE_RESULTS. Returns
+def _prune_images(messages: list[ModelMessage], keep: int = KEEP_IMAGE_RESULTS) -> list[ModelMessage] | None:
+	"""Once more than PRUNE_IMAGES_AT tool results carry images, keep images only in the last `keep`. Returns
 	None when nothing changes, so the history (and the provider's cached prefix) stays byte-identical between prunes."""
 	with_images = sum(
 		isinstance(p, ToolReturnPart) and isinstance(p.content, list) and any(map(_is_image, p.content))
@@ -1308,7 +1310,7 @@ def _prune_images(messages: list[ModelMessage]) -> list[ModelMessage] | None:
 		for j, part in enumerate(parts):
 			if isinstance(part, ToolReturnPart) and isinstance(part.content, list) and any(map(_is_image, part.content)):
 				seen += 1
-				if seen > KEEP_IMAGE_RESULTS:
+				if seen > keep:
 					content = [('[older screenshot removed]' if _is_image(c) else c) for c in part.content]
 					parts[j] = replace(part, content=content)
 					out[i] = m = replace(m, parts=parts)
@@ -1441,12 +1443,13 @@ def build_agent(
 				settings = {**settings, 'anthropic_thinking': {'type': 'adaptive', 'display': 'summarized'}}
 		capabilities = [Compaction(compact_at_tokens, max_context_chars), BrowserLoop(), Recording()]
 	model_own = getattr(model, 'settings', None) or {}
+	base_prompt = PIXEL_PROMPT if mode == 'pixel' else f'{SYSTEM_PROMPT}{AX_PROMPT if mode == "ultrafast" else ""}'
 	agent = Agent(
 		model,
 		deps_type=Session,
 		defer_model_check=True,
 		output_type=_outputs(output_type),
-		instructions=f'{SYSTEM_PROMPT}{AX_PROMPT if mode == "ultrafast" else ""}\n{instructions}'.strip(),
+		instructions=f'{base_prompt}\n{instructions}'.strip(),
 		# sequential: parallel python calls of one response run one after another, each timed from its own start (bu-pi
 		# executionMode 'sequential'). Timed at the call, a queued cell waited for the REPL on its stale budget and ran past
 		# the delivery point (rc1 Sonnet bub2-002 hit the hard timeout).
