@@ -575,8 +575,49 @@ class DomEngine:
 				return
 			time.sleep(0.05)
 
+	def _w3c_pointer_click(self, el: Any) -> bool:
+		"""Fallback for opacity:0 styled inputs (e.g. Amazon a-button-input): real W3C pointer click at element center."""
+		box = self._driver.execute_script(
+			"""
+			const r = arguments[0].getBoundingClientRect();
+			return {
+				x: r.left + r.width / 2,
+				y: r.top + r.height / 2,
+				width: r.width,
+				height: r.height,
+				vw: window.innerWidth || document.documentElement.clientWidth || 0,
+				vh: window.innerHeight || document.documentElement.clientHeight || 0,
+			};
+			""",
+			el,
+		)
+		if not isinstance(box, dict):
+			return False
+		width = float(box.get('width', 0) or 0)
+		height = float(box.get('height', 0) or 0)
+		vw = float(box.get('vw', 0) or 0)
+		vh = float(box.get('vh', 0) or 0)
+		x = float(box.get('x', -1) if box.get('x') is not None else -1)
+		y = float(box.get('y', -1) if box.get('y') is not None else -1)
+		if width <= 0 or height <= 0 or vw <= 0 or vh <= 0:
+			return False
+		if not (0 <= x < vw and 0 <= y < vh):
+			return False
+		px, py = int(round(x)), int(round(y))
+		if self._actions is not None:
+			self._actions.click(px, py)
+			return True
+		from selenium.webdriver.common.actions.action_builder import ActionBuilder
+
+		ab = ActionBuilder(self._driver)
+		ab.pointer_action.move_to_location(px, py)
+		ab.pointer_action.click()
+		ab.perform()
+		return True
+
 	def dom_act(self, op: str, id: int, text: str = '', enter: bool = False) -> dict[str, Any]:
 		"""Execute bu.click(id) or bu.type(id, text, enter=...) against the registered element."""
+		from selenium.common.exceptions import ElementClickInterceptedException, ElementNotInteractableException
 		from selenium.webdriver.common.keys import Keys
 
 		entry = self._registry.get(int(id))
@@ -596,7 +637,13 @@ class DomEngine:
 				if entry.tag == 'input' and entry.attributes.get('type', '').lower() == 'file':
 					raise RuntimeError('File input: clicking opens the OS file chooser; use upload_file(...) instead')
 				if self._strict_clicks:
-					el.click()
+					try:
+						el.click()
+					except ElementClickInterceptedException:
+						raise
+					except ElementNotInteractableException:
+						if not self._w3c_pointer_click(el):
+							raise
 				else:
 					try:
 						el.click()

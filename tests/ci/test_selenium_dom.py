@@ -836,3 +836,59 @@ def test_dom_tree_js_select_options_scroll_clip_and_popup_guards() -> None:
 	pop_body = js_text[pop_start:pop_end]
 	assert 'parseFloat(style.opacity) === 0' in pop_body
 	assert 'rect.bottom <= 0 || rect.right <= 0 || rect.left >= viewW || rect.top >= viewH' in pop_body
+
+
+def test_dom_engine_strict_clicks_w3c_fallback_for_non_interactable_button() -> None:
+	from selenium.common.exceptions import ElementClickInterceptedException, ElementNotInteractableException
+
+	# 1. Visible-rect opacity:0 styled input raising ElementNotInteractableException falls back to W3C pointer click (no JS .click())
+	driver = FakeDomWebDriver()
+	driver.elements['//*[@id="search-btn"]'].click = lambda: (_ for _ in ()).throw(
+		ElementNotInteractableException('element not interactable')
+	)  # type: ignore[method-assign]
+
+	js_clicks: list[str] = []
+	pointer_clicks: list[tuple[float, float]] = []
+	orig_exec = driver.execute_script
+
+	def exec_with_rect(script: str, *args: Any) -> Any:
+		if script == 'arguments[0].click()':
+			js_clicks.append(script)
+			return None
+		if 'const r = arguments[0].getBoundingClientRect();' in script:
+			return {'x': 120.0, 'y': 60.0, 'width': 80.0, 'height': 32.0, 'vw': 1280.0, 'vh': 800.0}
+		return orig_exec(script, *args)
+
+	driver.execute_script = exec_with_rect  # type: ignore[method-assign]
+
+	class _FakeActions:
+		def click(self, x: float, y: float) -> None:
+			pointer_clicks.append((x, y))
+
+	dom = DomEngine(driver, actions=_FakeActions(), strict_clicks=True)
+	dom.dom_state()
+	search_entry = next(e for e in dom._registry.values() if e.name == 'Search')
+	res = dom.dom_act('click', search_entry.id)
+	assert res['ok'] is True
+	assert pointer_clicks == [(120, 60)]
+	assert js_clicks == []
+
+	# 2. Zero-size hidden element still raises ElementNotInteractableException
+	def exec_zero_rect(script: str, *args: Any) -> Any:
+		if 'const r = arguments[0].getBoundingClientRect();' in script:
+			return {'x': 0.0, 'y': 0.0, 'width': 0.0, 'height': 0.0, 'vw': 1280.0, 'vh': 800.0}
+		return orig_exec(script, *args)
+
+	driver.execute_script = exec_zero_rect  # type: ignore[method-assign]
+	with pytest.raises(ElementNotInteractableException):
+		dom.dom_act('click', search_entry.id)
+	assert len(pointer_clicks) == 1
+
+	# 3. ElementClickInterceptedException (covered by overlay) MUST still raise without coordinate fallback
+	driver.elements['//*[@id="search-btn"]'].click = lambda: (_ for _ in ()).throw(
+		ElementClickInterceptedException('element click intercepted')
+	)  # type: ignore[method-assign]
+	driver.execute_script = exec_with_rect  # type: ignore[method-assign]
+	with pytest.raises(ElementClickInterceptedException):
+		dom.dom_act('click', search_entry.id)
+	assert len(pointer_clicks) == 1
