@@ -71,8 +71,17 @@
 		if (!(zIndex > 9000)) return;
 		const position = style.position;
 		if (position !== 'fixed' && position !== 'absolute') return;
-		if (style.display === 'none' || style.visibility === 'hidden') return;
+		if (style.display === 'none' || style.visibility === 'hidden' ||
+			style.visibility === 'collapse' || parseFloat(style.opacity) === 0) return;
 		if (rect.width <= 50 || rect.height <= 50) return;
+
+		// Flyout/submenu layers that were closed (e.g. Amazon's "Shop by department"
+		// panels) stay in the DOM and keep their high z-index. They are usually
+		// translated or faded out rather than set to display:none, so an off-screen
+		// or fully transparent layer must not be reported as a live overlay.
+		const viewW = window.innerWidth || document.documentElement.clientWidth;
+		const viewH = window.innerHeight || document.documentElement.clientHeight;
+		if (rect.bottom <= 0 || rect.right <= 0 || rect.left >= viewW || rect.top >= viewH) return;
 
 		const classes = (element.className || '').toString();
 		const id = element.id || '';
@@ -225,7 +234,9 @@
 				clipCurr = clipCurr.parentElement;
 				continue;
 			}
-			if (clipStyle.overflow !== 'visible' || clipStyle.overflowX !== 'visible' || clipStyle.overflowY !== 'visible') {
+			// Only hard clips hide content; auto/scroll containers (menus, flyouts) keep it reachable by scrolling.
+			const hardClip = (v) => v === 'hidden' || v === 'clip';
+			if (hardClip(clipStyle.overflowX) || hardClip(clipStyle.overflowY)) {
 				const parentRect = clipCurr.getBoundingClientRect();
 				if (centerX < parentRect.left || centerX > parentRect.right ||
 					centerY < parentRect.top || centerY > parentRect.bottom) {
@@ -609,6 +620,9 @@
 			shadowRoot: !!node.shadowRoot,
 			viewport: viewport,
 			children: childIds,
+			selectOptions: node.tagName === 'SELECT'
+				? Array.from(node.options || []).map(o => (o.label || o.textContent || '').trim()).filter(Boolean)
+				: undefined,
 			text: nodeText,
 			ariaLabel: node.getAttribute('aria-label'),
 			ariaDescription: node.getAttribute('aria-describedby'),

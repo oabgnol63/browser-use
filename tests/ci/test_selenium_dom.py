@@ -756,3 +756,83 @@ async def test_agent_strict_ui_removes_js_cdp_and_adds_prompt(tmp_path: Path, mo
 	finally:
 		_send_ipc(name, {'meta': 'shutdown'})
 		thread.join(timeout=5)
+
+
+class _SelectOptionsDomDriver(FakeDomWebDriver):
+	"""Fake WebDriver whose index.js payload ships a <select> with selectOptions and no <option> children."""
+
+	def __init__(self, select_options: list[Any]) -> None:
+		super().__init__()
+		self._select_options = select_options
+
+	def _fake_index_js(self) -> dict[str, Any]:
+		return {
+			'rootId': 1,
+			'iframeNodes': [],
+			'map': {
+				'1': {'tagName': 'body', 'children': [2], 'isVisible': True, 'isInteractive': False, 'attributes': {}},
+				'2': {
+					'tagName': 'select',
+					'children': [],
+					'attributes': {'id': 'searchDropdownBox', 'aria-label': 'Departments'},
+					'xpath': '//*[@id="searchDropdownBox"]',
+					'isVisible': True,
+					'isInteractive': True,
+					'highlightIndex': 0,
+					'viewport': {'x': 20, 'y': 40, 'width': 160, 'height': 30},
+					'text': '',
+					'selectOptions': self._select_options,
+				},
+			},
+		}
+
+
+def test_dom_engine_select_options_prefers_js_list_and_caps() -> None:
+	from browser_use.selenium.dom_engine import _MAX_SELECT_OPTIONS, _SHOWN_SELECT_OPTIONS
+
+	# 1. 30 options with no child <option> nodes are all surfaced (previously truncated at 5)
+	opts_30: list[Any] = [f'Category {i}' for i in range(30)]
+	opts_30[15] = 'Clothing, Shoes & Jewelry'
+	driver_30 = _SelectOptionsDomDriver(opts_30)
+	dom_30 = DomEngine(driver_30, iframe_handler=SeleniumIframeHandler(driver_30))
+	text_30 = dom_30.dom_state(max_chars=10_000)['text']
+	assert 'Clothing, Shoes & Jewelry' in text_30
+	assert 'Category 29' in text_30
+	assert '… ' not in text_30
+
+	# 2. Non-string / blank entries are safely ignored
+	driver_dirty = _SelectOptionsDomDriver([None, '', '   ', 42, {'bad': 1}, 'Books', 'Electronics'])
+	dom_dirty = DomEngine(driver_dirty, iframe_handler=SeleniumIframeHandler(driver_dirty))
+	text_dirty = dom_dirty.dom_state(max_chars=10_000)['text']
+	assert 'options: Books | Electronics' in text_dirty
+
+	# 3. Lists exceeding _MAX_SELECT_OPTIONS are capped and show `… N more` past _SHOWN_SELECT_OPTIONS
+	opts_70: list[Any] = [f'Dept {i}' for i in range(70)]
+	driver_70 = _SelectOptionsDomDriver(opts_70)
+	dom_70 = DomEngine(driver_70, iframe_handler=SeleniumIframeHandler(driver_70))
+	text_70 = dom_70.dom_state(max_chars=10_000)['text']
+	assert f'Dept {_SHOWN_SELECT_OPTIONS - 1}' in text_70
+	assert f'Dept {_SHOWN_SELECT_OPTIONS}' not in text_70
+	assert f'… {_MAX_SELECT_OPTIONS - _SHOWN_SELECT_OPTIONS} more' in text_70
+
+
+def test_dom_tree_js_select_options_scroll_clip_and_popup_guards() -> None:
+	js_path = Path(__file__).resolve().parents[2] / 'browser_use' / 'selenium' / 'dom_tree_js' / 'index.js'
+	js_text = js_path.read_text(encoding='utf-8')
+
+	# 1. <select> nodes serialize selectOptions directly
+	assert "selectOptions: node.tagName === 'SELECT'" in js_text
+
+	# 2. isElementVisible only hard-clips on hidden/clip, keeping auto/scroll drawers reachable
+	vis_start = js_text.index('function isElementVisible(')
+	vis_end = js_text.index('function isElementInteractive(')
+	vis_body = js_text[vis_start:vis_end]
+	assert "v === 'hidden' || v === 'clip'" in vis_body
+	assert 'hardClip(clipStyle.overflowX) || hardClip(clipStyle.overflowY)' in vis_body
+
+	# 3. maybeCollectPopup ignores transparent and off-screen closed overlay layers
+	pop_start = js_text.index('function maybeCollectPopup(')
+	pop_end = js_text.index('const INTERACTIVE_SELECTORS')
+	pop_body = js_text[pop_start:pop_end]
+	assert 'parseFloat(style.opacity) === 0' in pop_body
+	assert 'rect.bottom <= 0 || rect.right <= 0 || rect.left >= viewW || rect.top >= viewH' in pop_body

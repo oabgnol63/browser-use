@@ -64,6 +64,8 @@ _TAG_ROLE_MAP: dict[str, str] = {
 	'option': 'option',
 }
 
+_MAX_SELECT_OPTIONS = 60
+_SHOWN_SELECT_OPTIONS = 40  # Amazon's category <select> has ~30 entries; 5 hid the one the task needed
 _XPATH_FOR_ELEMENT_JS = """
 const el = arguments[0];
 if (!el) return {tag: '', xpath: '', attrs: {}, text: '', rect: {x: 0, y: 0, width: 0, height: 0}};
@@ -244,6 +246,15 @@ class DomEngine:
 	def _collect_select_options(self, node: dict[str, Any], node_map: dict[Any, Any]) -> list[str]:
 		if (node.get('tagName') or '').lower() != 'select':
 			return []
+		# Preferred source: labels attached to the <select> node by dom_tree_js.
+		# Child <option> nodes are zero-height/invisible and may be pruned or
+		# deduped away, which previously dropped options from long lists.
+		raw_options = node.get('selectOptions')
+		if isinstance(raw_options, list):
+			labels = [_clip(_norm(opt), 80) for opt in raw_options if isinstance(opt, str) and _norm(opt)]
+			if labels:
+				return labels[:_MAX_SELECT_OPTIONS]
+
 		options: list[str] = []
 
 		def gather(children: list[Any]) -> None:
@@ -423,8 +434,12 @@ class DomEngine:
 				if lines and entry.name and lines[-1].lower() == entry.name.lower():
 					lines.pop()
 				star = '*' if self._last_ids and entry.id not in self._last_ids else ''
-				more = f' | … {len(entry.options) - 5} more' if len(entry.options) > 5 else ''
-				opts = f'  options: {" | ".join(entry.options[:5])}{more}' if entry.options else ''
+				more = (
+					f' | … {len(entry.options) - _SHOWN_SELECT_OPTIONS} more'
+					if len(entry.options) > _SHOWN_SELECT_OPTIONS
+					else ''
+				)
+				opts = f'  options: {" | ".join(entry.options[:_SHOWN_SELECT_OPTIONS])}{more}' if entry.options else ''
 				hidden_tag = ' (hidden)' if is_file and not node.get('isVisible', True) else ''
 				line = (
 					f'{star}[{entry.id}] {entry.role}'
