@@ -147,6 +147,14 @@ class SeleniumDaemon:
 		}
 
 	def _dispatch_meta(self, cmd: str, req: dict[str, Any]) -> dict[str, Any]:
+		if cmd == 'secret_recipient':
+			# Only top-level fields. An iframe's URL cannot be inferred from the tab.
+			self.driver.switch_to.default_content()
+			field = self.driver.switch_to.active_element
+			if field.tag_name.lower() not in ('input', 'textarea') or not field.is_enabled():
+				return {'url': ''}
+			return {'url': self._safe_url()}
+
 		if cmd == 'ping':
 			return self._ping_response()
 

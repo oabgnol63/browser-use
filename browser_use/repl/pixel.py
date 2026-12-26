@@ -155,17 +155,22 @@ def build_pixel_namespace(
 	def scroll(
 		x: float = 500,
 		y: float = 500,
-		dy: float = 600,
+		dy: float | None = None,
 		dx: float = 0,
 		*,
 		down: bool | None = None,
 		pages: float | None = None,
 	) -> None:
-		"""Scroll at normalized (x, y) by (dx, dy) pixels, or by pages with down=True/False."""
+		"""Scroll at normalized (x, y). Default to a small step unless given CSS pixels or viewport pages."""
 		state.mark_acted()
-		if down is not None or pages is not None:
-			direction = 1.0 if down is not False else -1.0
-			dy = round(direction * float(pages if pages is not None else 1.0) * 600)
+		if pages is not None:
+			_, height = _ensure_viewport()
+			dy = round(float(pages) * height)
+		elif dy is None:
+			# Keep nearby items visible between screenshots, even in a short menu.
+			dy = 0 if dx else min(120, max(1, round(_ensure_viewport()[1] * 0.2)))
+		if down is not None:
+			dy = abs(dy) if down else -abs(dy)
 		if backend == 'selenium':
 			ipc_send({'meta': 'pixel_scroll', 'x': x, 'y': y, 'dx': dx, 'dy': dy}, response_timeout=30.0)
 		else:

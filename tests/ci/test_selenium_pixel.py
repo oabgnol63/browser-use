@@ -17,6 +17,7 @@ from pydantic_ai.messages import BinaryContent, ModelRequest, ToolReturnPart
 
 from browser_use import Agent, Browser
 from browser_use.selenium.actions import (
+	SeleniumActions,
 	compute_viewport,
 	is_macos_driver,
 	norm_to_viewport,
@@ -652,3 +653,95 @@ def test_daemon_ping_not_blocked_by_slow_webdriver_call() -> None:
 
 	assert nav_result.get('result') == {'frameId': 'main'}
 	assert 'https://slow.test' in fake.nav_history
+
+
+async def test_pixel_secret_requires_matching_site_and_focused_input(tmp_path, monkeypatch):
+	from browser_use.repl import Repl
+
+	fake = FakeWebDriver()
+	field = MagicMock(tag_name='input')
+	monkeypatch.setattr(fake.switch_to, 'active_element', field, raising=False)
+	name, thread = _start_fake_daemon(fake, pixel_mode=True)
+	repl = Repl(
+		tmp_path,
+		env={'BU_NAME': name, 'BU_BACKEND': 'selenium'},
+		mode='pixel',
+		secrets={'https://shop.test': {'login': 'sample123'}},
+	)
+	try:
+		code = "type_secret('login')"
+		assert 'PermissionError' in str((await repl.call('exec', code, 30))['error'])
+		fake.get('https://shop.test/login')
+		field.tag_name = 'iframe'
+		assert (await repl.call('exec', code, 30))['error']
+		assert not fake.actions_log
+		field.tag_name = 'input'
+		assert (await repl.call('exec', code, 30))['error'] is None
+		assert fake.actions_log
+	finally:
+		await repl.close()
+		_send_ipc(name, {'meta': 'shutdown'})
+		thread.join(timeout=5)
+
+
+def test_pixel_viewport_excludes_browser_chrome_before_first_screenshot():
+	fake = FakeWebDriver()
+	actions = SeleniumActions(fake, pixel_mode=True)
+	assert actions.viewport_size() == (100, 50)
+	assert not fake.execute_script_calls
+
+
+async def test_pixel_page_scroll_uses_css_viewport_height(tmp_path):
+	from browser_use.repl import Repl
+
+	fake = FakeWebDriver()
+	name, thread = _start_fake_daemon(fake, pixel_mode=True)
+	repl = Repl(tmp_path, env={'BU_NAME': name, 'BU_BACKEND': 'selenium'}, mode='pixel')
+	try:
+		result = await repl.call(
+			'exec', 'screenshot()\nscroll(down=False, pages=0.9)\nscroll(down=True, pages=1.0)\nscroll(dy=120)', 30
+		)
+		assert result['error'] is None
+		deltas = [
+			event['deltaY']
+			for batch in fake.actions_log
+			for source in batch['actions']
+			for event in source['actions']
+			if event['type'] == 'scroll'
+		]
+		# A 100-pixel-high screenshot at DPR 2 represents 50 CSS pixels.
+		assert deltas == [-45, 50, 120]
+	finally:
+		await repl.close()
+		_send_ipc(name, {'meta': 'shutdown'})
+		thread.join(timeout=5)
+
+
+@pytest.mark.parametrize(('height', 'step'), [(400, 80), (900, 120)])
+def test_pixel_scroll_default_preserves_context(tmp_path, height, step):
+	from browser_use.repl.pixel import build_pixel_namespace
+
+	ipc = MagicMock(return_value={'width': 1200, 'height': height})
+	ns, _ = build_pixel_namespace(
+		backend='selenium',
+		ipc_send=ipc,
+		shots=tmp_path,
+		cdp=MagicMock(),
+		raw_cdp=MagicMock(),
+		helpers=MagicMock(),
+		add_image=MagicMock(),
+		checkpoint=MagicMock(),
+		show_image=MagicMock(),
+		type_secret_pixel=MagicMock(),
+		secret_names=MagicMock(),
+		check_url=MagicMock(),
+	)
+	scroll = ns['scroll']
+	scroll(125, 500)
+	scroll(125, 500, down=False)
+	scroll(dx=40)
+	scroll(dy=-500)
+	scroll(down=False, pages=0.9)
+	events = [call.args[0] for call in ipc.call_args_list if call.args[0]['meta'] == 'pixel_scroll']
+	assert events[0]['x'] == 125
+	assert [event['dy'] for event in events] == [step, -step, 0, -500, -round(height * 0.9)]

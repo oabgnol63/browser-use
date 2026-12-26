@@ -947,7 +947,11 @@ def _install(ns: dict, secrets: list) -> tuple[Any, Captcha, Callable[[float], s
 			helpers.cdp('Input.dispatchKeyEvent', type='rawKeyDown', **a, commands=['selectAll'])
 			helpers.cdp('Input.dispatchKeyEvent', type='keyUp', **a)
 		try:  # the browser's own records (frame trees, isolated worlds), never page JS
-			url, node = _recipient()
+			if backend == 'selenium' and mode == 'pixel':
+				url = helpers._send({'meta': 'secret_recipient'})['url'] if scoped else ''
+				node = {}
+			else:
+				url, node = _recipient()
 		except Exception:  # unknown recipient: scoped secrets fail closed below
 			url, node = '', {}
 
@@ -985,12 +989,8 @@ def _install(ns: dict, secrets: list) -> tuple[Any, Captcha, Callable[[float], s
 
 		def type_secret_pixel(name: str) -> None:
 			"""Type the secret called `name` into the currently focused element (pixel mode)."""
-			candidates = [(totp(v) if name.endswith('bu_2fa_code') else v, scope) for n, v, scope in secrets if n == name]
-			if not candidates:
-				raise KeyError(f'No secret named {name!r}; secret_names() lists them')
-			value = candidates[0][0]
 			pixel_state.mark_acted()
-			_type_keys(value)
+			type_secret(name)
 
 		pixel_ns, pixel_state = build_pixel_namespace(
 			backend=backend,

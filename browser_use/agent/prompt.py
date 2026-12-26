@@ -95,7 +95,7 @@ Available Helpers (pixel-only; `js`, `cdp`, `bu`, and `page_info` do not exist):
 - Navigation: `goto_url(url)`, `go_back()`, `go_forward()`, `refresh()`, `wait(seconds=1.0)`.
 - Vision: `screenshot()` (captures viewport as a native image; auto-captured after mutations), `show_image(path)`.
 - Pointer: `click(x, y, button='left', clicks=1)` (`clicks=2` double-clicks), `type_at(x, y, text, submit=False, clear=False)` (clicks `(x, y)` to focus, optionally clears, types `text`, optionally presses Enter — do not issue a separate `click()` first), `hover(x, y)`, `drag(x1, y1, x2, y2)`.
-- Scroll: `scroll(x=500, y=500, dy=600, dx=0)` or `scroll(down=True, pages=1.0)`.
+- Scroll: `scroll(x, y)` moves down 20% of the viewport (up to 120 CSS pixels), `scroll(x, y, down=False)` moves up. Coordinates default to the center. In menus and sidebars, aim inside the panel, take one small step, then inspect the next screenshot. Stop when the target is visible. If you overshoot, reverse with a smaller step. Use `dy`/`dx` for signed CSS pixels or `pages` for viewport heights, e.g. `scroll(down=False, pages=0.9)`.
 - Keyboard: `press_key(key, modifiers=0)` (`'Enter'`, `'Tab'`, `'Escape'`, `'Backspace'`, `'Delete'`, `'ArrowUp'`, `'ArrowDown'`, `'ArrowLeft'`, `'ArrowRight'`, `'PageUp'`, `'PageDown'`, `'Home'`, `'End'`; modifiers bitmask: `1`=Alt, `2`=Ctrl, `4`=Meta/Cmd, `8`=Shift), `type_text(text)`.
 - Tabs: `new_tab(url='about:blank')`, `list_tabs()`, `current_tab()`, `switch_tab(target_id)`, `close_tab(target_id=None)`.
 - Workspace: `checkpoint(filename, value, partial=True)`, `report_issue(message)` (only for browser-use tool bugs, not website issues).

@@ -134,14 +134,17 @@ class SeleniumActions:
 				continue
 		return None, None
 
+	def _calibrate_viewport(self, img_w: int, img_h: int) -> tuple[int, int]:
+		window_w, window_h = self._window_size()
+		vp_w, vp_h, self._dpr = compute_viewport(img_w, img_h, window_w, window_h, self.dpr_override)
+		self._viewport = (vp_w, vp_h)
+		return self._viewport
+
 	def capture_screenshot(self, fmt: str = 'jpeg', quality: int = 75) -> dict[str, Any]:
 		"""Capture a screenshot via W3C WebDriver and calibrate CSS viewport dimensions without JS."""
 		png_bytes: bytes = self.driver.get_screenshot_as_png()
 		img_w, img_h = png_dimensions(png_bytes)
-		window_w, window_h = self._window_size()
-		vp_w, vp_h, dpr = compute_viewport(img_w, img_h, window_w, window_h, self.dpr_override)
-		self._viewport = (vp_w, vp_h)
-		self._dpr = dpr
+		vp_w, vp_h = self._calibrate_viewport(img_w, img_h)
 
 		if fmt.lower() in ('jpeg', 'jpg'):
 			image_bytes = png_to_jpeg(png_bytes, quality=quality)
@@ -152,7 +155,7 @@ class SeleniumActions:
 			'data': base64.b64encode(image_bytes).decode('ascii'),
 			'width': vp_w,
 			'height': vp_h,
-			'dpr': dpr,
+			'dpr': self._dpr,
 			'img_width': img_w,
 			'img_height': img_h,
 		}
@@ -161,7 +164,10 @@ class SeleniumActions:
 		"""Return logical viewport CSS dimensions (width, height). Never calls execute_script in pixel_mode."""
 		if self._viewport:
 			return self._viewport
-		if not self.pixel_mode:
+		if self.pixel_mode:
+			# The outer window includes browser chrome even before the first agent screenshot.
+			return self._calibrate_viewport(*png_dimensions(self.driver.get_screenshot_as_png()))
+		else:
 			try:
 				result = self.driver.execute_script('return [window.innerWidth, window.innerHeight]')
 				if result and len(result) >= 2 and result[0] and result[1]:
