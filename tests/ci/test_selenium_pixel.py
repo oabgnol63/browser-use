@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from browser_harness import _ipc as ipc
@@ -38,6 +38,16 @@ from browser_use.selenium.saucelabs import (
 	update_session_status,
 )
 from tests.ci.conftest import script
+
+
+def test_enter_char_after_raw_keydown_does_not_type_twice() -> None:
+	actions = SeleniumActions(MagicMock())
+	with patch.object(actions, 'press_key') as press, patch.object(actions, 'insert_text') as insert:
+		actions.key_event('rawKeyDown', key='Enter')
+		actions.key_event('char', text='\r')
+		actions.key_event('keyUp', key='Enter')
+		press.assert_called_once_with('Enter', 0)
+		insert.assert_not_called()
 
 
 def _make_png(width: int = 200, height: int = 100, mode: str = 'RGB') -> bytes:
@@ -150,6 +160,91 @@ class FakeWebDriver:
 
 	def quit(self) -> None:
 		self.quit_called = True
+
+
+@pytest.mark.parametrize('background', [True, False])
+def test_create_target_navigates_new_tab_without_scripts(background: bool) -> None:
+	driver = FakeWebDriver()
+	daemon = SeleniumDaemon(driver, name='tabs', browser_name='chrome', pixel_mode=True)
+	params = {'url': 'https://example.test/new', 'background': background}
+	assert daemon.dispatch({'method': 'Target.createTarget', 'params': params}) == {'result': {'targetId': 'tab-2'}}
+	assert driver.tab_urls['tab-2'] == params['url']
+	assert driver.current_window_handle == ('tab-1' if background else 'tab-2')
+	assert driver.execute_script_calls == []
+
+
+def test_activate_missing_target_reports_failure() -> None:
+	driver = FakeWebDriver()
+	daemon = SeleniumDaemon(driver, name='tabs', browser_name='chrome', pixel_mode=True)
+	assert 'error' in daemon.dispatch({'method': 'Target.activateTarget', 'params': {'targetId': 'missing'}})
+	assert driver.current_window_handle == 'tab-1'
+
+
+def test_attached_tab_evaluation_preserves_current_tab() -> None:
+	driver = FakeWebDriver()
+	daemon = SeleniumDaemon(driver, name='tabs', browser_name='chrome', pixel_mode=False)
+	driver.switch_to.new_window()
+	sid = daemon.dispatch({'method': 'Target.attachToTarget', 'params': {'targetId': 'tab-1'}})['result']['sessionId']
+	request = {'method': 'Runtime.evaluate', 'session_id': sid, 'params': {'expression': 'location.href'}}
+	with patch.object(driver, 'execute_script', side_effect=lambda *_: driver.current_url):
+		assert daemon.dispatch(request)['result']['result']['value'] == 'https://example.test/'
+	assert driver.current_window_handle == 'tab-2'
+	daemon.dispatch({'method': 'Target.detachFromTarget', 'params': {'sessionId': sid}})
+	assert 'error' in daemon.dispatch(request)
+
+
+def test_detaching_one_session_keeps_other_attachment_alive() -> None:
+	driver = FakeWebDriver()
+	daemon = SeleniumDaemon(driver, name='tabs', browser_name='chrome', pixel_mode=False)
+	request = {'method': 'Target.attachToTarget', 'params': {'targetId': 'tab-1'}}
+	first = daemon.dispatch(request)['result']['sessionId']
+	second = daemon.dispatch(request)['result']['sessionId']
+	daemon.dispatch({'method': 'Target.detachFromTarget', 'params': {'sessionId': first}})
+	assert 'result' in daemon.dispatch({'method': 'Page.reload', 'session_id': second})
+
+
+def test_attached_frame_stays_in_its_original_window() -> None:
+	driver = FakeWebDriver()
+	daemon = SeleniumDaemon(driver, name='tabs', browser_name='chrome', pixel_mode=False)
+	sid = daemon.dispatch({'method': 'Target.attachToTarget', 'params': {'targetId': 'iframe:0'}})['result']['sessionId']
+	driver.switch_to.new_window()
+	with (
+		patch.object(daemon.iframes, 'in_frame') as frame,
+		patch.object(driver, 'execute_script', side_effect=lambda *_: driver.title),
+	):
+		response = daemon.dispatch({'method': 'Runtime.evaluate', 'session_id': sid, 'params': {'expression': 'document.title'}})
+		assert response['result']['result']['value'] == 'Example'
+		frame.assert_called_once_with((0,))
+	assert driver.current_window_handle == 'tab-2'
+
+
+def test_tab_session_navigation_restores_focus_on_error() -> None:
+	driver = FakeWebDriver()
+	daemon = SeleniumDaemon(driver, name='tabs', browser_name='chrome', pixel_mode=True)
+	sid = daemon.dispatch({'meta': 'session'})['session_id']
+	driver.switch_to.new_window()
+	request = {'method': 'Page.navigate', 'session_id': sid, 'params': {'url': 'https://example.test/next'}}
+	assert 'result' in daemon.dispatch(request)
+	assert driver.tab_urls['tab-1'] == 'https://example.test/next'
+	with patch.object(driver, 'get', side_effect=RuntimeError('navigation failed')):
+		assert daemon.dispatch(request) == {'error': 'navigation failed'}
+	assert driver.current_window_handle == 'tab-2'
+	assert driver.execute_script_calls == []
+
+
+@pytest.mark.parametrize('cdp', [False, True])
+def test_closing_background_tab_keeps_current_tab(cdp: bool) -> None:
+	driver = FakeWebDriver()
+	daemon = SeleniumDaemon(driver, name='tabs', browser_name='chrome', pixel_mode=True)
+	driver.switch_to.new_window()
+	driver.switch_to.new_window()
+	driver.switch_to.window('tab-1')
+	if cdp:
+		assert daemon.dispatch({'method': 'Target.closeTarget', 'params': {'targetId': 'tab-2'}}) == {'result': {'success': True}}
+	else:
+		assert daemon.dispatch({'meta': 'close_tab', 'target_id': 'tab-2'}) == {'closed': 'tab-2'}
+	assert driver.window_handles == ['tab-1', 'tab-3']
+	assert driver.current_window_handle == 'tab-1'
 
 
 def _start_fake_daemon(driver: Any, *, pixel_mode: bool = True) -> tuple[str, threading.Thread]:

@@ -403,7 +403,8 @@ class SeleniumActions:
 		if event_type in ('keyDown', 'rawKeyDown'):
 			if key in NAMED_KEYS_LIST or (modifiers & 7):
 				self.press_key(key, modifiers)
-				self._skip_char = text or key
+				# A raw keydown can omit the text sent by the following char event.
+				self._skip_char = text or {'Enter': '\r', 'Tab': '\t', 'Space': ' '}.get(key, key)
 				return
 			if text:
 				self.insert_text(text)

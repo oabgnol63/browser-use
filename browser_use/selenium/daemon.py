@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -40,6 +41,7 @@ _PIXEL_CDP_ALLOWLIST = frozenset(
 		'Input.dispatchKeyEvent',
 		'Browser.getVersion',
 		'Target.getTargets',
+		'Target.createTarget',
 		'Target.activateTarget',
 		'Target.closeTarget',
 		'Target.attachToTarget',
@@ -88,7 +90,8 @@ class SeleniumDaemon:
 		self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='selenium-driver')
 
 		self._events: list[dict[str, Any]] = []
-		self._sessions: dict[str, str] = {}
+		# Attachment ID -> (owning window, optional iframe target).
+		self._sessions: dict[str, tuple[str, str | None]] = {}
 		self._job_passed: bool | None = None
 		self._quit_done = False
 		self._stop_event: asyncio.Event | None = None
@@ -207,12 +210,7 @@ class SeleniumDaemon:
 
 		if cmd == 'close_tab':
 			tid = req.get('target_id') or self.driver.current_window_handle
-			handles = self._window_handles()
-			self.driver.switch_to.window(tid)
-			self.driver.close()
-			remaining = [h for h in handles if h != tid]
-			if remaining:
-				self.driver.switch_to.window(remaining[-1])
+			self._close_tab(tid)
 			return {'closed': tid}
 
 		if cmd == 'drain_events':
@@ -306,9 +304,39 @@ class SeleniumDaemon:
 
 		raise ValueError(f'Unknown meta command: {cmd}')
 
+	def _close_tab(self, target: str) -> None:
+		current = self.driver.current_window_handle
+		remaining = [h for h in self.driver.window_handles if h != target]
+		if current != target:
+			self.driver.switch_to.window(target)
+		try:
+			self.driver.close()
+		finally:
+			if current != target:
+				self.driver.switch_to.window(current)
+		if current == target and remaining:
+			self.driver.switch_to.window(remaining[-1])
+
 	def _dispatch_cdp(self, method: str, params: dict[str, Any], req: dict[str, Any]) -> dict[str, Any]:
-		result = self._route_cdp(method, params, req)
-		return {'result': result}
+		# WebDriver has one selected window. Borrow it for a session-scoped command.
+		sid = req.get('session_id')
+		restore = None
+		if sid and not method.startswith(('Target.', 'Browser.')):
+			if sid.startswith('se-tab-'):
+				target = sid.removeprefix('se-tab-')
+			elif sid in self._sessions:
+				target, _ = self._sessions[sid]
+			else:
+				raise ValueError(f'Unknown Selenium session: {sid}')
+			current = self.driver.current_window_handle
+			if current != target:
+				self.driver.switch_to.window(target)
+				restore = current
+		try:
+			return {'result': self._route_cdp(method, params, req)}
+		finally:
+			if restore is not None:
+				self.driver.switch_to.window(restore)
 
 	def _route_cdp(self, method: str, params: dict[str, Any], req: dict[str, Any]) -> Any:
 		if self.pixel_mode and method not in _PIXEL_CDP_ALLOWLIST:
@@ -390,29 +418,38 @@ class SeleniumDaemon:
 					self.driver.switch_to.window(current)
 			return {'targetInfos': targets}
 
+		if method == 'Target.createTarget':
+			unsupported = params.keys() - {'url', 'background', 'newWindow'}
+			if unsupported:
+				raise ValueError(f'Unsupported Selenium target options: {sorted(unsupported)}')
+			current = self.driver.current_window_handle
+			self.driver.switch_to.new_window('window' if params.get('newWindow') else 'tab')
+			try:
+				tid = self.driver.current_window_handle
+				url = params.get('url')
+				if url and url != 'about:blank':
+					self.actions.navigate(url)
+				return {'targetId': tid}
+			finally:
+				if params.get('background'):
+					self.driver.switch_to.window(current)
+
 		if method == 'Target.activateTarget':
-			tid = params.get('targetId')
-			if tid in self._window_handles():
-				self.driver.switch_to.window(tid)
+			self.driver.switch_to.window(params['targetId'])
 			return {}
 
 		if method == 'Target.closeTarget':
 			tid = params.get('targetId', self.driver.current_window_handle)
-			handles = self._window_handles()
-			if tid in handles:
-				with contextlib.suppress(Exception):
-					self.driver.switch_to.window(tid)
-					self.driver.close()
-				remaining = [h for h in handles if h != tid]
-				if remaining:
-					with contextlib.suppress(Exception):
-						self.driver.switch_to.window(remaining[-1])
+			self._close_tab(tid)
 			return {'success': True}
 
 		if method == 'Target.attachToTarget':
 			tid = str(params['targetId'])
-			sid = f'se-att-{tid}'
-			self._sessions[sid] = tid
+			sid = f'se-att-{uuid.uuid4().hex}'
+			if self.iframes.resolve_chain(tid):
+				self._sessions[sid] = (self.driver.current_window_handle, tid)
+			else:
+				self._sessions[sid] = (tid, None)
 			return {'sessionId': sid}
 
 		if method == 'Target.detachFromTarget':
@@ -482,7 +519,7 @@ class SeleniumDaemon:
 			raise RuntimeError('Unsupported on Selenium in pixel mode: Runtime.evaluate is disabled (zero DOM access)')
 
 		sid = req.get('session_id')
-		target_id = self._sessions.get(sid) if sid else None
+		target_id = self._sessions[sid][1] if sid in self._sessions else None
 		frame_chain = self.iframes.resolve_chain(target_id)
 		ctx = self.iframes.in_frame(frame_chain) if frame_chain else contextlib.nullcontext()
 		with ctx:
